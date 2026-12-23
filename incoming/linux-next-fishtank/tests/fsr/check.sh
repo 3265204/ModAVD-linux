@@ -49,4 +49,5 @@ MODAVD_HOST_SUPER_RESOLUTION=1080p "$out/spatial"
 "$out/bench" 1080 90 144
 "$out/bench" 1080 120 144
 TEST_GUEST_165HZ=1 "$out/bench" 1080 120 144
+TEST_VARIABLE_165HZ=1 "$out/bench" 1080 120 144
 "$out/bench" 1080 120 120

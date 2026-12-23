@@ -53,6 +53,8 @@ int main(int argc, char** argv) {
     std::vector<double> intervals;
     Clock::time_point lastPaint;
     const bool guest165 = qEnvironmentVariableIntValue("TEST_GUEST_165HZ") == 1;
+    const bool variable = qEnvironmentVariableIntValue("TEST_VARIABLE_165HZ") == 1;
+    if (variable && (repeat || limit < 3 || hz != 120 || display != 144)) return 2;
     Clock::time_point start;
     constexpr int seconds = 3;
     HostFrameGeneration controller([&](const QImage& frame, bool middle) {
@@ -86,13 +88,24 @@ int main(int argc, char** argv) {
         }
     }, [] { return true; }, [=] { return 1000000000LL / display; });
     start = Clock::now() + 100ms;
-    const int count = (seconds + 1) * hz;
+    // Warm up at 120 FPS, then cross half refresh and recover. Quantize
+    // the full timeline once so half-second transitions do not reset phase.
+    const int rates[] = {120, 120, 90, 80, 60, 90, 120, 120};
+    std::vector<Clock::duration> arrivals;
+    for (int segment = 0; segment < (seconds + 1) * 2; ++segment) {
+        const int rate = variable ? rates[segment] : hz;
+        for (int i = 0; i < rate / 2; ++i) {
+            const auto index = segment * rate / 2 + i;
+            const auto ns = (guest165 || variable)
+                                    ? ((index * 165LL + rate / 2) / rate) * 1000000000LL / 165
+                                    : index * 1000000000LL / rate;
+            arrivals.push_back(std::chrono::nanoseconds(ns));
+        }
+    }
+    const int count = int(arrivals.size());
     std::thread producer([&] {
         for (int i = 0; i < count; ++i) {
-            // Optionally snap 120 FPS guest updates to the 165 Hz Android clock.
-            const auto ns = guest165 ? ((i * 165LL + hz / 2) / hz) * 1000000000LL / 165
-                                     : i * 1000000000LL / hz;
-            std::this_thread::sleep_until(start + std::chrono::nanoseconds(ns));
+            std::this_thread::sleep_until(start + arrivals[i]);
             if (repeat)
                 controller.enqueueBorrowedFrame(sequence[(i / 3) % sequence.size()]);
             else
@@ -103,6 +116,8 @@ int main(int argc, char** argv) {
     });
     app.exec();
     producer.join();
+    if (variable) std::printf("Variable 165 Hz guest, 120/90/80/60/90/120 FPS\n");
+    if (variable && (peak < 2 || intervals.empty())) return 4;
     const int expected = repeat ? count / 3 : count;
     std::printf("Qt offscreen %dx%d %d->%d Hz, originals=%d/%d ordered=%d, "
                 "%ds window: real=%.2f generated=%.2f total=%.2f /s\n",

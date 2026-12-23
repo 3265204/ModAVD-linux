@@ -57,7 +57,7 @@ index 7da75c6..367f718 100644
          // selects a new preset size in the local UI tool window, this signal automatically
          // updates the remote emulator backend to reflect the newly chosen form factor.
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 145ea44..86fe3fa 100644
+index 145ea44..82a1d10 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -10,7 +10,13 @@
@@ -110,7 +110,7 @@ index 145ea44..86fe3fa 100644
      bool haveFrame = hasFrame();
      Qt::WindowFlags flags = mContainer.windowFlags();
  
-@@ -2238,6 +2250,36 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+@@ -2238,6 +2250,41 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
      QPainter painter(this);
      QRect bg(QPoint(0, 0), this->size());
      painter.fillRect(bg, Qt::black);
@@ -125,14 +125,19 @@ index 145ea44..86fe3fa 100644
 +        painter.rotate(-90 * turns);
 +        const auto dpr = devicePixelRatioF();
 +#ifdef MODAVD_LINUX_VULKAN_FSR
-+        // Keep the source scaler and its full-size allocation hot. Only the
-+        // midpoint uses this separate, already opaque, lower-resolution image.
-+        if (mHostFrameGen && !mGeneratedGuestFrame.isNull()) {
-+            const QRectF dst(-imageSize.width()*0.5, -imageSize.height()*0.5,
++        // Use the same bilinear draw for both kinds of frames. A separate
++        // pre-scale on originals alone causes alternating long and short paints.
++        // Keep the area filter for text when shrinking by more than 2:1.
++        const auto source = mGuestScreen.frameSize();
++        const bool generated = !mGeneratedGuestFrame.isNull();
++        if (mHostFrameGen && (generated || (imageSize.width() * dpr * 2 >= source.width() &&
++                                            imageSize.height() * dpr * 2 >= source.height()))) {
++            const auto& image = generated ? mGeneratedGuestFrame : mGuestScreen.scaledTo(source, 1.0);
++            const QRectF dst(-imageSize.width() * 0.5, -imageSize.height() * 0.5,
 +                             imageSize.width(), imageSize.height());
 +            painter.setRenderHint(QPainter::SmoothPixmapTransform);
-+            painter.drawImage(dst, mGeneratedGuestFrame);
-+            mHostFrameGen->notePaint(mGeneratedGuestFrame, false);
++            painter.drawImage(dst, image);
++            mHostFrameGen->notePaint(image, false);
 +            return;
 +        }
 +#endif
@@ -147,7 +152,7 @@ index 145ea44..86fe3fa 100644
  
      if (mBackingSurface) {
          double dpr = 1.0;
-@@ -2304,6 +2346,9 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+@@ -2304,6 +2351,9 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
          {
              const QImage& guestScreen = mGuestScreen.scaledTo(drawSize, dpr);
              painter.drawImage(topLeft, guestScreen);
@@ -157,7 +162,7 @@ index 145ea44..86fe3fa 100644
          }
          if (!mRotatedScreenMaskPixmap.isNull()) {
              painter.drawPixmap(r, mRotatedScreenMaskPixmap);
-@@ -2331,6 +2376,10 @@ void EmulatorQtWindow::raise() {
+@@ -2331,6 +2381,10 @@ void EmulatorQtWindow::raise() {
  }
  
  void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
@@ -168,7 +173,7 @@ index 145ea44..86fe3fa 100644
      mSharedMemoryRenderer.reset(renderer);
      if (mSharedMemoryRenderer) {
          // Connect the signal from the renderer to our slot.
-@@ -2342,6 +2391,13 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
+@@ -2342,6 +2396,13 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
                      &android::skin::HostNativeFrameWindow::enqueueBorrowedFrame,
                      Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
          } else
@@ -182,7 +187,7 @@ index 145ea44..86fe3fa 100644
  #endif
          {
              connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
-@@ -2374,6 +2430,42 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2374,6 +2435,42 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                                        mGameFps && mGameFps->running());
              });
      }
@@ -225,7 +230,7 @@ index 145ea44..86fe3fa 100644
  #endif
      using android::emulation::control::Image;
      using android::emulation::control::ImageFormat;
-@@ -2384,6 +2476,12 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2384,6 +2481,12 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                  &android::skin::HostNativeFrameWindow::enqueueOwnedFrame,
                  Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
      } else
@@ -238,7 +243,7 @@ index 145ea44..86fe3fa 100644
  #endif
      {
          connect(this, &EmulatorQtWindow::frameReady, this,
-@@ -2419,6 +2517,12 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2419,6 +2522,12 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                      &android::skin::HostNativeFrameWindow::enqueueBorrowedFrame,
                      Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
          } else
@@ -251,7 +256,7 @@ index 145ea44..86fe3fa 100644
  #endif
          {
              connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
-@@ -2430,6 +2534,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2430,6 +2539,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
              ? std::make_shared<std::atomic<int>>(guest_present_fps_wire::kUnknownRate)
              : nullptr;
      if (fps) mGameFps = std::make_unique<FishtankGameFps>(this, fps);
@@ -261,7 +266,7 @@ index 145ea44..86fe3fa 100644
      mStreamer = std::make_unique<SharedStreamEmulator>(
              shm_handle,
              [this, transport_type, fps](const Image* image) {
-@@ -2448,6 +2555,22 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2448,6 +2560,22 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
  #ifdef _WIN32
                  if (mHostNative)
                      mHostNative->notifyDisplay(static_cast<uint32_t>(image->format().display()));
@@ -284,7 +289,7 @@ index 145ea44..86fe3fa 100644
  #endif
                  if (transport_type == StreamTransport::MMAP) {
                      mSharedMemoryRenderer->update(image->format().width(),
-@@ -2814,7 +2937,7 @@ void EmulatorQtWindow::slot_clearInstance() {
+@@ -2814,7 +2942,7 @@ void EmulatorQtWindow::slot_clearInstance() {
      mDecoupledExitPolicy->markClosed();
      mEngineExitTimer.stop();
      if (mEngineExitCleanup) {
@@ -293,7 +298,7 @@ index 145ea44..86fe3fa 100644
          cleanup();
      }
      if (mStreamer) {
-@@ -2822,6 +2945,10 @@ void EmulatorQtWindow::slot_clearInstance() {
+@@ -2822,6 +2950,10 @@ void EmulatorQtWindow::slot_clearInstance() {
      }
  #ifdef _WIN32
      mHostNative.reset();
@@ -304,7 +309,7 @@ index 145ea44..86fe3fa 100644
  #endif
  #ifndef __APPLE__
      if (mToolWindow) {
-@@ -3230,6 +3357,9 @@ void EmulatorQtWindow::setPortraitBootFrame(const QSize& target,
+@@ -3230,6 +3362,9 @@ void EmulatorQtWindow::setPortraitBootFrame(const QSize& target,
  
  void EmulatorQtWindow::slot_setWindowSize(int w, int h, QSemaphore* semaphore) {
      QSemaphoreReleaser semReleaser(semaphore);
@@ -314,7 +319,7 @@ index 145ea44..86fe3fa 100644
      const QSize chrome = ToolWindow::windowChrome();
      mContainer.resize(w + chrome.width(), h + chrome.height());
  }
-@@ -3309,6 +3439,16 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+@@ -3309,6 +3444,16 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
          }
      }
  

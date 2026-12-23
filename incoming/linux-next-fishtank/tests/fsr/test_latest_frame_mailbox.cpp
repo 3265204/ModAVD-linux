@@ -23,6 +23,16 @@ int main() {
     assert(box.takeDrops() == 1);
     assert(box.offer(10003));
     assert(box.take().value() == 10003);
+    std::optional<int> prior;
+    assert(box.offer(1, true));
+    assert(!box.offer(2, true));
+    assert(!box.offer(3, true));
+    assert(box.take(&prior) == 3 && prior == 2);
+    assert(box.takeDrops() == 1);
+    assert(box.offer(4, true));
+    assert(!box.offer(5, true));
+    box.cancel();
+    assert(!box.take(&prior) && !prior && box.takeDrops() == 2);
     box.close();
     assert(!box.offer(10004));
     assert(!box.take());

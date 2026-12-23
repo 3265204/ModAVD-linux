@@ -1,0 +1,259 @@
+From 77478b84189806d82e379cf87bf2a9eb3935d3a4 Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:56:16 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E5=B9=B3=E6=BB=91=E5=B8=A7=E7=8E=87?=
+ =?UTF-8?q?=E6=B3=A2=E5=8A=A8=E6=97=B6=E7=9A=84=E7=AA=97=E5=8F=A3=E7=BB=98?=
+ =?UTF-8?q?=E5=88=B6=E5=92=8C=E8=A1=A5=E5=B8=A7=E9=97=B4=E9=9A=94?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 17 ++++--
+ .../android/skin/qt/host-frame-generation.cpp | 61 +++++++++++++------
+ .../android/skin/qt/host-frame-generation.h   |  2 +-
+ .../src/android/skin/qt/linux-frame-mailbox.h | 24 ++++++--
+ 4 files changed, 73 insertions(+), 31 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index f4978c1..7819f54 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2251,14 +2251,19 @@ void EmulatorQtWindow::paintEvent(QPaintEvent*) {
+         painter.rotate(-90 * turns);
+         const auto dpr = devicePixelRatioF();
+ #ifdef MODAVD_LINUX_VULKAN_FSR
+-        // Keep the source scaler and its full-size allocation hot. Only the
+-        // midpoint uses this separate, already opaque, lower-resolution image.
+-        if (mHostFrameGen && !mGeneratedGuestFrame.isNull()) {
+-            const QRectF dst(-imageSize.width()*0.5, -imageSize.height()*0.5,
++        // Use the same bilinear draw for both kinds of frames. A separate
++        // pre-scale on originals alone causes alternating long and short paints.
++        // Keep the area filter for text when shrinking by more than 2:1.
++        const auto source = mGuestScreen.size();
++        const bool generated = !mGeneratedGuestFrame.isNull();
++        if (mHostFrameGen && (generated || (imageSize.width() * dpr * 2 >= source.width() &&
++                                            imageSize.height() * dpr * 2 >= source.height()))) {
++            const auto& image = generated ? mGeneratedGuestFrame : mGuestScreen.scaledTo(source, 1.0);
++            const QRectF dst(-imageSize.width() * 0.5, -imageSize.height() * 0.5,
+                              imageSize.width(), imageSize.height());
+             painter.setRenderHint(QPainter::SmoothPixmapTransform);
+-            painter.drawImage(dst, mGeneratedGuestFrame);
+-            mHostFrameGen->notePaint(mGeneratedGuestFrame, false);
++            painter.drawImage(dst, image);
++            mHostFrameGen->notePaint(image, false);
+             return;
+         }
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+index a5e4ba9..e10b6f5 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+@@ -110,19 +110,29 @@ void HostFrameGeneration::enqueueBorrowedFrame(const QImage& frame) {
+ }
+ void HostFrameGeneration::enqueue(QImage frame, qint64 stamp, uint64_t epoch, FrameSample raw) {
+     if (epoch != mInputEpoch.load()) return;
+-    if (mInput.offer(StampedFrame{std::move(frame), stamp, epoch, raw})) {
++    if (mInput.offer(StampedFrame{std::move(frame), stamp, epoch, raw}, mAdaptiveCap > 0)) {
+         if (!QMetaObject::invokeMethod(this, [this] { drain(); }, Qt::QueuedConnection)) {
+             mInput.cancel();
+         }
+     }
+ }
+ void HostFrameGeneration::drain() {
+-    if (auto latest = mInput.take()) {
++    std::optional<StampedFrame> previous;
++    if (auto latest = mInput.take(&previous)) {
+         if (latest->epoch != mInputEpoch.load()) return;
+         if (latest->epoch != mGuiEpoch) {
+             discardHistory();
+             mGuiEpoch = latest->epoch;
+         }
++        if (previous) {
++            if (mGridStep && previous->epoch == mGuiEpoch &&
++                mClock.nsecsElapsed() - previous->arrivalNs <= 2 * mGridStep) {
++                if (mTraceFrames) observeSample(mRawSourceTrace, previous->raw);
++                submit(previous->image, previous->arrivalNs);
++            } else {
++                ++mOvertaken;
++            }
++        }
+         if (mTraceFrames) observeSample(mRawSourceTrace, latest->raw);
+         submit(latest->image, latest->arrivalNs);
+     }
+@@ -253,18 +263,21 @@ void HostFrameGeneration::tickGrid() {
+     }
+     auto slot = std::move(mSlots.front());
+     mSlots.pop_front();
+-    if (!slot.image.isNull()) publish(slot.image, slot.middle);
++    if (!slot.image.isNull()) publish(slot.image, slot.phase != 0);
+     else ++mDeadlineTimeout;
+     armGrid();
+ }
+ bool HostFrameGeneration::scheduleGrid(const QImage& frame, qint64 stamp, qint64 step,
+                                        qint64 period, bool visible) {
+     const bool active = mGridStep > 0;
+-    const bool eligible = mAdaptiveCap && mReady && visible && mWasVisible && mDirect &&
++    // Brief dips below half refresh should not empty the queue. Only hold
++    // the grid there when the selected cap can cover the extra refresh.
++    const int exitPercent = mAdaptiveCap >= 3 ? 250 : 200;
++    const bool eligible = mAdaptiveCap && mReady && visible && mWasVisible && (active || mDirect) &&
+                           step >= 3 * ms && step <= 10 * ms &&
+                           mCadenceNs * 100 > step * (active ? 99 : 106) &&
+-                          mCadenceNs * 100 < step * (active ? 207 : 179) &&
+-                          period > 0 && period <= step * 3 && mPrevious.size() == frame.size();
++                          mCadenceNs * 100 < step * (active ? exitPercent : 179) &&
++                          period > 0 && period <= step * 4 && mPrevious.size() == frame.size();
+     if (!eligible || (active && step != mGridStep)) {
+         if (active) leaveGrid(!mSlots.empty() && visible && mPrevious.size() == frame.size());
+         mGridCandidates = 0;
+@@ -272,7 +285,8 @@ bool HostFrameGeneration::scheduleGrid(const QImage& frame, qint64 stamp, qint64
+     }
+     if (!active && ++mGridCandidates < 5) return false;
+     const qint64 now = mClock.nsecsElapsed();
+-    const qint64 lead = step * 9 / 4;
++    // Reserve computation time for jitter and three-slot pairs.
++    const qint64 lead = step * 7 / 2;
+     if (!active) {
+         mGridStep = step;
+         mFilteredStamp = stamp;
+@@ -288,26 +302,30 @@ bool HostFrameGeneration::scheduleGrid(const QImage& frame, qint64 stamp, qint64
+         const qint64 predicted = mFilteredStamp + mCadenceNs;
+         mFilteredStamp = std::clamp((predicted * 3 + stamp) / 4, stamp - step / 2, stamp + step / 2);
+     }
+-    if (now - stamp > 2 * step || mSlots.size() >= 5 || mGridTime > stamp + 3 * step) {
++    if (now - stamp > 2 * step || mSlots.size() >= 7 || mGridTime > stamp + lead + step) {
+         leaveGrid(false);
+         return false;
+     }
+-    // Preserve every original. Put one midpoint in a two-refresh gap.
+-    const bool insert = active && mFilteredStamp + lead - mGridTime >= step * 3 / 2;
++    // Round each source timestamp onto the same display clock. A late
++    // pair can span several ticks. Never fill a gap by repeating a picture.
++    const qint64 ticks = (mFilteredStamp + lead - mGridTime + step / 2) / step;
++    const int factor = int(std::clamp<qint64>(ticks, 1, mAdaptiveCap));
+     const bool wasEmpty = mSlots.empty();
+     const uint64_t serial = ++mSerial;
+-    if (insert) {
+-        mGridTime += step;
+-        mSlots.push_back({mGridTime, serial, true, {}});
++    if (factor > 1) {
++        for (int phase = 1; phase < factor; ++phase) {
++            mGridTime += step;
++            mSlots.push_back({mGridTime, serial, phase, {}});
++        }
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+-            mJob = Job{serial, mPrevious, frame, std::max(period, 5 * ms), 2};
++            mJob = Job{serial, mPrevious, frame, std::max(period, 5 * ms), factor};
+         }
+         ++mSubmitted;
+         mCv.notify_one();
+     }
+     mGridTime += step;
+-    mSlots.push_back({mGridTime, serial, false, frame});
++    mSlots.push_back({mGridTime, serial, 0, frame});
+     if (wasEmpty) armGrid();
+     mLastArrival = stamp;
+     mWasVisible = visible;
+@@ -488,15 +506,18 @@ void HostFrameGeneration::result(uint64_t serial, std::vector<QImage> generated,
+         return;
+     }
+     if (mGridStep) {
++        const auto size = interpolationSize(mPrevious.size());
++        bool found = false;
+         for (auto& slot : mSlots) {
+-            if (slot.serial != serial || !slot.middle) continue;
+-            if (generated.size() == 1 && generated.front().size() == interpolationSize(mPrevious.size()))
+-                slot.image = std::move(generated.front());
++            if (slot.serial != serial || !slot.phase) continue;
++            found = true;
++            const size_t index = size_t(slot.phase - 1);
++            if (index < generated.size() && generated[index].size() == size)
++                slot.image = std::move(generated[index]);
+             else
+                 ++mInvalid;
+-            return;
+         }
+-        ++mStale;
++        if (!found) ++mStale;
+         return;
+     }
+     if (serial != mSerial || mPending.isNull()) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+index c94c79b..1000d6a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+@@ -60,7 +60,7 @@ class HostFrameGeneration final : public QObject {
+     struct Slot {
+         qint64 time;
+         uint64_t serial;
+-        bool middle;
++        int phase;  // 0 for the original, otherwise the 1-based batch index.
+         QImage image;
+     };
+     bool scheduleGrid(const QImage&, qint64 stamp, qint64 step, qint64 period, bool visible);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/linux-frame-mailbox.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/linux-frame-mailbox.h
+index 5217f75..6f75f69 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/linux-frame-mailbox.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/linux-frame-mailbox.h
+@@ -14,18 +14,31 @@ namespace android::skin {
+ template <class T>
+ class LatestFrameMailbox {
+    public:
+-    bool offer(T frame) {
++    // A paced consumer can still use one recent predecessor when the GUI
++    // missed a wakeup. A longer backlog collapses to the newest pair.
++    bool offer(T frame, bool preservePair = false) {
+         std::lock_guard<std::mutex> lock(mMutex);
+         if (mClosed) return false;
+-        if (mLatest) ++mDropped;
++        if (mPrevious) ++mDropped;
++        if (preservePair) {
++            mPrevious = std::move(mLatest);
++        } else {
++            mPrevious.reset();
++            if (mLatest) ++mDropped;
++        }
+         mLatest = std::move(frame);
+         if (mPosted) return false;
+         mPosted = true;
+         return true;
+     }
+-    std::optional<T> take() {
++    std::optional<T> take(std::optional<T>* previous = nullptr) {
+         std::lock_guard<std::mutex> lock(mMutex);
+         mPosted = false;
++        if (previous)
++            *previous = std::move(mPrevious);
++        else if (mPrevious)
++            ++mDropped;
++        mPrevious.reset();
+         auto value = std::move(mLatest);
+         mLatest.reset();
+         return value;
+@@ -33,6 +46,8 @@ class LatestFrameMailbox {
+     void cancel() {
+         std::lock_guard<std::mutex> lock(mMutex);
+         if (mLatest) ++mDropped;
++        if (mPrevious) ++mDropped;
++        mPrevious.reset();
+         mLatest.reset();
+         mPosted = false;
+     }
+@@ -45,13 +60,14 @@ class LatestFrameMailbox {
+     void close() {
+         std::lock_guard<std::mutex> lock(mMutex);
+         mClosed = true;
++        mPrevious.reset();
+         mPosted = false;
+         mLatest.reset();
+     }
+
+    private:
+     std::mutex mMutex;
+-    std::optional<T> mLatest;
++    std::optional<T> mLatest, mPrevious;
+     uint64_t mDropped = 0;
+     bool mPosted = false, mClosed = false;
+ };
