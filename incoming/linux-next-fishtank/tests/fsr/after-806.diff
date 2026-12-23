@@ -1,5 +1,5 @@
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
-index 7da75c6..578fbe4 100644
+index 7da75c6..f3b19b5 100644
 --- a/android/android-ui/apps/fishtank/main.cpp
 +++ b/android/android-ui/apps/fishtank/main.cpp
 @@ -12,6 +12,12 @@
@@ -15,11 +15,21 @@ index 7da75c6..578fbe4 100644
  #include <thread>
  #include "aemu/base/Debug.h"
  #include "aemu/base/ProcessControl.h"
-@@ -552,6 +558,17 @@ extern "C" int modavdHostFgCapabilitiesJson();
+@@ -552,6 +558,27 @@ extern "C" int modavdHostFgCapabilitiesJson();
  int main(int argc, char* argv[]) {
  #ifdef _WIN32
      if(argc==2&&strcmp(argv[1],"--host-fg-capabilities-json")==0)return modavdHostFgCapabilitiesJson();
 +#elif defined(MODAVD_LINUX_VULKAN_FSR)
++    if (argc == 2 && !std::strcmp(argv[1], "--host-nvof-capabilities-json")) {
++        const QString path = QFileInfo(QStringLiteral("/proc/self/exe")).canonicalPath();
++        if (path.isEmpty()) return 1;
++        QLibrary lib(path + QStringLiteral("/lib64/libmodavd-nvof.so"));
++        auto probe = reinterpret_cast<int (*)()>(lib.resolve("modavd_nvof_probe"));
++        int cap = probe ? probe() : 0;
++        std::printf(R"({"schema":1,"nvof":{"available":%s,"max_multiplier":%d}})" "\n",
++                    cap >= 2 ? "true" : "false", cap);
++        return 0;
++    }
 +    if (argc == 2 && !std::strcmp(argv[1], "--host-fg-capabilities-json")) {
 +        const QString path = QFileInfo(QStringLiteral("/proc/self/exe")).canonicalPath();
 +        if (path.isEmpty()) return 1;
@@ -33,7 +43,7 @@ index 7da75c6..578fbe4 100644
  #endif
      base_configure_logs(kLogDefaultOptions);
      injectFishtankConsoleAgents();
-@@ -705,6 +722,12 @@ int main(int argc, char* argv[]) {
+@@ -705,6 +732,12 @@ int main(int argc, char* argv[]) {
          }
  #endif
          syncDisplayModeWithBackend(window);

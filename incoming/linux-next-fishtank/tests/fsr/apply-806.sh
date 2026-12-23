@@ -13,7 +13,7 @@ for name in emulator-qt-window.{h,cpp} guest-screen-image.h modavd-keymap.{h,cpp
     exclude+=("--exclude=$qt/$name")
 done
 git apply --check "$here/after-806.diff"
-for patch in "$here"/../../000[1-7]-*.patch; do
+for patch in "$here"/../../000[1-8]-*.patch; do
     git -c core.whitespace=cr-at-eol apply "${exclude[@]}" "$patch"
 done
 git apply "$here/after-806.diff"

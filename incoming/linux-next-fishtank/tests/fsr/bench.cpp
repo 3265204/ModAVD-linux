@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     }
     const int h = std::atoi(argv[1]), hz = std::atoi(argv[2]), display = std::atoi(argv[3]);
     if ((h != 360 && h != 720 && h != 1080) ||
-        (hz != 30 && hz != 60 && hz != 72 && hz != 70 && hz != 80 && hz != 90 && hz != 120) ||
+        (hz != 24 && hz != 30 && hz != 48 && hz != 60 && hz != 72 && hz != 70 && hz != 80 && hz != 90 && hz != 120) ||
         (display != 60 && display != 120 && display != 144) || (repeat && hz % 3)) return 2;
     const int w = h * 16 / 9;
     const auto packed = strip(w, h).convertToFormat(QImage::Format_RGB888);
@@ -44,19 +44,30 @@ int main(int argc, char** argv) {
                               packed.bytesPerLine(), packed.format());
     QImage canvas(w, h, QImage::Format_RGB32);
     int originals = 0, generated = 0, seen = 0;
-    bool invalid = false, wasGenerated = false;
+    bool invalid = false;
+    const bool optical = qgetenv("MODAVD_HOST_FRAME_GENERATION_NVOF") == "1";
+    const int limit = optical ? qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER") : 2;
+    int burst = 0, peak = 0;
+    QImage lastGenerated;
     Clock::time_point start;
     constexpr int seconds = 3;
     HostFrameGeneration controller([&](const QImage& frame, bool middle) {
         const auto elapsed = Clock::now() - start;
         if (frame.isNull() || (!middle && frame.size()!=canvas.size()) ||
-            (middle && (wasGenerated || frame.width()*h!=frame.height()*w))) invalid = true;
+            (middle && (frame.width()*h!=frame.height()*w || !seen))) invalid = true;
         if (!middle) {
             const auto& expected = sequence[seen % sequence.size()];
             if (repeat ? frame != expected : frame.cacheKey() != expected.cacheKey()) invalid = true;
             ++seen;
         }
-        wasGenerated = middle;
+        if (middle) {
+            if (++burst >= limit || frame == lastGenerated) invalid = true;
+            peak = std::max(peak, burst);
+            lastGenerated = frame;
+        } else {
+            burst = 0;
+            lastGenerated = {};
+        }
         QPainter painter(&canvas);
         painter.setCompositionMode(QPainter::CompositionMode_Source);
         painter.setRenderHint(QPainter::SmoothPixmapTransform); painter.drawImage(canvas.rect(), frame);
@@ -85,6 +96,13 @@ int main(int argc, char** argv) {
                 "%ds window: real=%.2f generated=%.2f total=%.2f /s\n",
                 w, h, hz, display, seen, expected, !invalid, seconds,
                 double(originals)/seconds, double(generated)/seconds, double(originals+generated)/seconds);
+    if (optical) {
+        const int distinctHz = repeat ? hz / 3 : hz;
+        const int target = std::min(display, distinctHz * limit);
+        std::printf("Adaptive cap=%d peak=%d target=%d\n",limit,peak+1,target);
+        if ((originals + generated) > seconds * (target+2)) return 1;
+        if (display >= 2*distinctHz && (originals + generated)*10 < 8*seconds*target) return 1;
+    }
     if (invalid || seen != expected || (display == hz && generated != 0)) return 1;
     if (display > hz && !generated) return 3;
     return 0;

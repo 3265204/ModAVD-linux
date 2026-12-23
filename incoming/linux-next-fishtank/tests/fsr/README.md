@@ -6,7 +6,7 @@ Linux x86_64 的独立窗口通过 Vulkan 1.3 使用 AMD FidelityFX SDK 2.4.0。
 
 下面两种基线任选其一，使用干净的临时 QEMU 源码目录。在本目录下设置 `QEMU` 指向该目录。
 
-* 已有 Linux 窗口基线 `f60cfcbaeafaff03ee5951680813fd868ed037aa` 依次应用本主题的 0001 到 0007。如已应用 0001 到 0006，只需追加 0007。
+* 已有 Linux 窗口基线 `f60cfcbaeafaff03ee5951680813fd868ed037aa` 依次应用本主题的 0001 到 0007。如已应用 0001 到 0006，只需追加 0007。可选的 [NVIDIA 光流](../nvof/README.md) 需继续应用 0008。
 * release/0.56 的窗口基线 `18e9acf7eb071c51fc0ef6a37422844adc0d02ca` 按下方命令应用 Windows PR #806 的补丁和 Linux 适配。旧 Linux 补丁有七个文件与新版窗口重叠。`apply-806.sh` 在这些文件上改用 `after-806.diff`，保留 0.56 的画面尺寸接口、帧率协议和 Windows 原生窗口。该脚本会改动传入的临时目录。
 
 ```sh
@@ -29,6 +29,6 @@ python3 "$provider/manifest.py" "$STAGE"
 env -u DISPLAY "$STAGE/fishtank" --host-fg-capabilities-json
 ```
 
-配套管理器基于 ModAVDManager #604，图形界面基于 ModAVD-FlutterUI #11。用该管理器的 `info` 检查实例可用选项。支持补帧的窗口应仅列出 fsr 和倍率 2，超分辨率按独立探测结果提供 1080p、1440p、2160p。每次打开窗口重新校验程序和插件。丢失组件、校验失败或显卡不可用时仍能显示原画面。
+配套管理器基于 ModAVDManager #604，图形界面基于 ModAVD-FlutterUI #11。用该管理器的 `info` 检查实例可用选项。仅安装 FSR 时，可用补帧选项为 fsr 和倍率 2，超分辨率按独立探测结果提供 1080p、1440p、2160p。每次打开窗口重新校验程序和插件。丢失组件、校验失败或显卡不可用时仍能显示原画面。
 
 `check.sh` 验证输入队列、合成运动、重复帧、尺寸变化、插帧顺序、独立超分与同时启用两项功能。离屏计数来自 Qt 回调。144 Hz 屏幕上约 72 FPS 的输入有空间做两倍补帧，90 FPS 输入会保留原帧。1920×1080 输入默认用 960×540 计算中间帧以降低延迟。实机测试还应检查游戏、旋转、窗口重开和显示器实际呈现。

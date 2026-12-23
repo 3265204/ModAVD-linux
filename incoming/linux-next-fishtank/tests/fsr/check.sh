@@ -17,7 +17,7 @@ done
 for name in bench spatial; do
     g++ "${flags[@]}" "$name.cpp" "$out"/host-frame-*.o "${libs[@]}" -o "$out/$name"
 done
-unset MODAVD_HOST_SUPER_RESOLUTION MODAVD_HOST_FRAME_GENERATION MODAVD_HOST_FRAME_GENERATION_FSR
+unset MODAVD_HOST_SUPER_RESOLUTION MODAVD_HOST_FRAME_GENERATION MODAVD_HOST_FRAME_GENERATION_FSR MODAVD_HOST_FRAME_GENERATION_NVOF
 "$out/mailbox"
 "$out/qa"
 for target in 1080p 1440p 2160p; do
