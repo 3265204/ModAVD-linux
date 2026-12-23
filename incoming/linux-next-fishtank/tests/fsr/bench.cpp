@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+#include "host-frame-generation.h"
+#include "fsr_provider_qa.cpp"
+#include <QCoreApplication>
+#include <string_view>
+#include <QPainter>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+using android::skin::HostFrameGeneration;
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+// A cyclic horizontal pan with 8 px of motion per original. Views of a doubled
+// strip test padded stride and keep memory bounded at higher resolutions.
+static QImage strip(int w, int h) {
+    auto base = image(w, h, 0);
+    QImage result(2 * w, h + 1, QImage::Format_RGBA8888);
+    for (int y = 0; y < h; ++y) {
+        const auto* row = base.data() + size_t(w) * y * 4;
+        std::memcpy(result.scanLine(y), row, 4 * w);
+        std::memcpy(result.scanLine(y) + 4 * w, row, 4 * w);
+    }
+    return result;
+}
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    const bool repeat = argc == 5 && std::string_view(argv[4]) == "--repeat";
+    if (argc != 4 && !repeat) {
+        std::fprintf(stderr, "usage: bench <height> <input Hz> <display Hz> [--repeat]\n");
+        return 2;
+    }
+    const int h = std::atoi(argv[1]), hz = std::atoi(argv[2]), display = std::atoi(argv[3]);
+    if ((h != 360 && h != 720 && h != 1080) ||
+        (hz != 30 && hz != 60 && hz != 72 && hz != 70 && hz != 80 && hz != 90 && hz != 120) ||
+        (display != 60 && display != 120 && display != 144) || (repeat && hz % 3)) return 2;
+    const int w = h * 16 / 9;
+    const auto packed = strip(w, h).convertToFormat(QImage::Format_RGB888);
+    std::vector<QImage> sequence;
+    for (int shift = 0; shift < w; shift += 8)
+        sequence.emplace_back(packed.constBits() + (w - shift) * 3, w, h,
+                              packed.bytesPerLine(), packed.format());
+    QImage canvas(w, h, QImage::Format_RGB32);
+    int originals = 0, generated = 0, seen = 0;
+    bool invalid = false, wasGenerated = false;
+    Clock::time_point start;
+    constexpr int seconds = 3;
+    HostFrameGeneration controller([&](const QImage& frame, bool middle) {
+        const auto elapsed = Clock::now() - start;
+        if (frame.isNull() || (!middle && frame.size()!=canvas.size()) ||
+            (middle && (wasGenerated || frame.width()*h!=frame.height()*w))) invalid = true;
+        if (!middle) {
+            const auto& expected = sequence[seen % sequence.size()];
+            if (repeat ? frame != expected : frame.cacheKey() != expected.cacheKey()) invalid = true;
+            ++seen;
+        }
+        wasGenerated = middle;
+        QPainter painter(&canvas);
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform); painter.drawImage(canvas.rect(), frame);
+        painter.end();
+        controller.notePaint(canvas, false);
+        if (elapsed >= 1s && elapsed < 1s + seconds * 1s)
+            ++(middle ? generated : originals);
+    }, [] { return true; }, [=] { return 1000000000LL / display; });
+    start = Clock::now() + 100ms;
+    const int count = (seconds + 1) * hz;
+    std::thread producer([&] {
+        for (int i = 0; i < count; ++i) {
+            std::this_thread::sleep_until(start + std::chrono::nanoseconds(i * 1000000000LL / hz));
+            if (repeat)
+                controller.enqueueBorrowedFrame(sequence[(i / 3) % sequence.size()]);
+            else
+                controller.enqueueOwnedFrame(sequence[i % sequence.size()]);
+        }
+        std::this_thread::sleep_until(start + (seconds + 1) * 1s + 150ms);
+        QMetaObject::invokeMethod(&app, &QCoreApplication::quit, Qt::QueuedConnection);
+    });
+    app.exec();
+    producer.join();
+    const int expected = repeat ? count / 3 : count;
+    std::printf("Qt offscreen %dx%d %d->%d Hz, originals=%d/%d ordered=%d, "
+                "%ds window: real=%.2f generated=%.2f total=%.2f /s\n",
+                w, h, hz, display, seen, expected, !invalid, seconds,
+                double(originals)/seconds, double(generated)/seconds, double(originals+generated)/seconds);
+    if (invalid || seen != expected || (display == hz && generated != 0)) return 1;
+    if (display > hz && !generated) return 3;
+    return 0;
+}
