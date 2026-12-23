@@ -33,3 +33,12 @@ MODAVD_HOST_SUPER_RESOLUTION=1080p "$out/spatial"
 rc=0
 "$out/bench" 1080 90 144 || rc=$?
 test "$rc" = 3
+# Exercise the multi-phase path and its adaptive output ceiling separately.
+export MODAVD_HOST_FRAME_GENERATION_MULTIPLIER=6
+for fps in 24 30 48 60 72; do "$out/bench" 1080 "$fps" 144; done
+"$out/bench" 1080 120 144 --repeat
+"$out/bench" 1080 60 60
+for cap in 3 4 5; do
+    MODAVD_HOST_FRAME_GENERATION_MULTIPLIER="$cap" "$out/bench" 1080 30 144
+done
+MODAVD_HOST_SUPER_RESOLUTION=1080p "$out/spatial"

@@ -45,8 +45,9 @@ int main(int argc, char** argv) {
     QImage canvas(w, h, QImage::Format_RGB32);
     int originals = 0, generated = 0, seen = 0;
     bool invalid = false;
-    const bool optical = qgetenv("MODAVD_HOST_FRAME_GENERATION_NVOF") == "1";
-    const int limit = optical ? qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER") : 2;
+    const bool adaptive = qgetenv("MODAVD_HOST_FRAME_GENERATION_NVOF") == "1" ||
+                          qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER") > 2;
+    const int limit = adaptive ? qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER") : 2;
     int burst = 0, peak = 0;
     QImage lastGenerated;
     Clock::time_point start;
@@ -96,7 +97,7 @@ int main(int argc, char** argv) {
                 "%ds window: real=%.2f generated=%.2f total=%.2f /s\n",
                 w, h, hz, display, seen, expected, !invalid, seconds,
                 double(originals)/seconds, double(generated)/seconds, double(originals+generated)/seconds);
-    if (optical) {
+    if (adaptive) {
         const int distinctHz = repeat ? hz / 3 : hz;
         const int target = std::min(display, distinctHz * limit);
         std::printf("Adaptive cap=%d peak=%d target=%d\n",limit,peak+1,target);

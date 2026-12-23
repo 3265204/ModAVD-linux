@@ -1,5 +1,5 @@
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
-index 7da75c6..f3b19b5 100644
+index 7da75c6..367f718 100644
 --- a/android/android-ui/apps/fishtank/main.cpp
 +++ b/android/android-ui/apps/fishtank/main.cpp
 @@ -12,6 +12,12 @@
@@ -36,8 +36,8 @@ index 7da75c6..f3b19b5 100644
 +        QLibrary lib(path + QStringLiteral("/lib64/libmodavd-fsr.so"));
 +        auto probe = reinterpret_cast<int (*)()>(lib.resolve("modavd_fsr_probe"));
 +        const int bits = probe ? probe() : 0;
-+        std::printf(R"({"schema":1,"fsr":{"available":%s,"max_multiplier":2},"fsr1":%s})" "\n",
-+                    bits & 1 ? "true" : "false", bits & 2 ? "true" : "false");
++        std::printf(R"({"schema":1,"fsr":{"available":%s,"max_multiplier":%d},"fsr1":%s})" "\n",
++                    bits & 1 ? "true" : "false", bits & 4 ? 6 : 2, bits & 2 ? "true" : "false");
 +        return 0;
 +    }
  #endif
