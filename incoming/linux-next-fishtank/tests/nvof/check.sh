@@ -13,3 +13,4 @@ for cap in 2 3 4 5; do
     MODAVD_HOST_FRAME_GENERATION_MULTIPLIER="$cap" "$out/bench" 1080 30 144
 done
 MODAVD_HOST_SUPER_RESOLUTION=1080p "$out/spatial"
+TEST_GUEST_165HZ=1 "$out/bench" 1080 120 144

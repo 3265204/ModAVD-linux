@@ -50,6 +50,9 @@ int main(int argc, char** argv) {
     const int limit = adaptive ? qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER") : 2;
     int burst = 0, peak = 0;
     QImage lastGenerated;
+    std::vector<double> intervals;
+    Clock::time_point lastPaint;
+    const bool guest165 = qEnvironmentVariableIntValue("TEST_GUEST_165HZ") == 1;
     Clock::time_point start;
     constexpr int seconds = 3;
     HostFrameGeneration controller([&](const QImage& frame, bool middle) {
@@ -74,14 +77,22 @@ int main(int argc, char** argv) {
         painter.setRenderHint(QPainter::SmoothPixmapTransform); painter.drawImage(canvas.rect(), frame);
         painter.end();
         controller.notePaint(canvas, false);
-        if (elapsed >= 1s && elapsed < 1s + seconds * 1s)
+        if (elapsed >= 1s && elapsed < 1s + seconds * 1s) {
             ++(middle ? generated : originals);
+            const auto stamp = Clock::now();
+            if (lastPaint.time_since_epoch().count())
+                intervals.push_back(std::chrono::duration<double, std::milli>(stamp - lastPaint).count());
+            lastPaint = stamp;
+        }
     }, [] { return true; }, [=] { return 1000000000LL / display; });
     start = Clock::now() + 100ms;
     const int count = (seconds + 1) * hz;
     std::thread producer([&] {
         for (int i = 0; i < count; ++i) {
-            std::this_thread::sleep_until(start + std::chrono::nanoseconds(i * 1000000000LL / hz));
+            // Optionally snap 120 FPS guest updates to the 165 Hz Android clock.
+            const auto ns = guest165 ? ((i * 165LL + hz / 2) / hz) * 1000000000LL / 165
+                                     : i * 1000000000LL / hz;
+            std::this_thread::sleep_until(start + std::chrono::nanoseconds(ns));
             if (repeat)
                 controller.enqueueBorrowedFrame(sequence[(i / 3) % sequence.size()]);
             else
@@ -97,6 +108,14 @@ int main(int argc, char** argv) {
                 "%ds window: real=%.2f generated=%.2f total=%.2f /s\n",
                 w, h, hz, display, seen, expected, !invalid, seconds,
                 double(originals)/seconds, double(generated)/seconds, double(originals+generated)/seconds);
+    if (!intervals.empty()) {
+        std::sort(intervals.begin(), intervals.end());
+        const auto pct = [&](int n) { return intervals[intervals.size() * n / 100]; };
+        std::printf("Paint interval ms p5/median/p95/p99/max %.2f %.2f %.2f %.2f %.2f\n",
+                    pct(5), pct(50), pct(95), pct(99), intervals.back());
+        if (adaptive && hz == 120 && display == 144 && !repeat &&
+            (pct(95) > 10.5 || pct(5) < 3.5 || (originals + generated) < seconds * 137)) return 4;
+    }
     if (adaptive) {
         const int distinctHz = repeat ? hz / 3 : hz;
         const int target = std::min(display, distinctHz * limit);
