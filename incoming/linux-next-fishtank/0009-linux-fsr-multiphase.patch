@@ -1,0 +1,665 @@
+From ce3e76118822753270133d2aaed152ece0f1998c Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:25:36 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E5=9C=A8=20Vulkan=20FSR=20=E4=B8=8A?=
+ =?UTF-8?q?=E6=8C=89=E5=88=B7=E6=96=B0=E7=8E=87=E8=BF=9B=E8=A1=8C=E5=A4=9A?=
+ =?UTF-8?q?=E6=97=B6=E5=88=BB=E6=8F=92=E5=B8=A7?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../apps/fishtank/linux/fsr/bridge.cpp        | 30 ++++++-
+ .../apps/fishtank/linux/fsr/build.py          | 17 ++++
+ .../apps/fishtank/linux/fsr/exports.map       |  2 +-
+ .../linux/fsr/fsr_display_plane_provider.h    |  3 +-
+ .../apps/fishtank/linux/fsr/multi.hlsl        | 42 ++++++++++
+ .../apps/fishtank/linux/fsr/provider.cpp      | 38 ++++++---
+ .../apps/fishtank/linux/fsr/vulkan.h          | 17 ++--
+ android/android-ui/apps/fishtank/main.cpp     |  4 +-
+ .../android/skin/qt/host-frame-generation.cpp | 51 ++++++------
+ .../android/skin/qt/host-frame-generation.h   |  3 +-
+ .../skin/qt/host-frame-interpolator.cpp       | 83 ++++++++++++-------
+ .../android/skin/qt/host-frame-interpolator.h |  2 +
+ 12 files changed, 213 insertions(+), 79 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/multi.hlsl
+
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/bridge.cpp b/android/android-ui/apps/fishtank/linux/fsr/bridge.cpp
+index e4d1ee4..d4a635e 100644
+--- a/android/android-ui/apps/fishtank/linux/fsr/bridge.cpp
++++ b/android/android-ui/apps/fishtank/linux/fsr/bridge.cpp
+@@ -3,6 +3,7 @@
+ // The emulator's Qt runtime uses the Android toolchain's libc++.
+ #include "fsr_display_plane_provider.h"
+ #include <new>
++#include <cstring>
+
+ struct Stream {
+     FsrDisplayPlaneProvider provider;
+@@ -23,16 +24,21 @@ Stream* modavd_fg_open() noexcept {
+     }
+ }
+ void modavd_fg_close(Stream* s) noexcept { delete s; }
+-const uint8_t* modavd_fg_run(Stream* s, const uint8_t* a, const uint8_t* b, int w, int h, size_t sa,
+-                             size_t sb, bool cut, float ms, const char** error,
++const uint8_t* modavd_fg_batch(Stream* s, const uint8_t* a, const uint8_t* b, int w, int h, size_t sa,
++                             size_t sb, bool cut, float ms, int factor, const char** error,
+                              const char** version) noexcept {
+     if (!s || !error || !version) return nullptr;
+-    const bool ok = s->provider.generate(a, b, w, h, sa, sb, cut, ms, s->result);
++    const bool ok = s->provider.generate(a, b, w, h, sa, sb, cut, ms, s->result, factor);
+     *error = s->provider.error().c_str();
+     *version = s->provider.version().c_str();
+-    if (!ok || s->result.size() != size_t(w) * h * 4) return nullptr;
++    if (!ok || s->result.size() != size_t(w) * h * 4 * (factor - 1)) return nullptr;
+     return s->result.data();
+ }
++const uint8_t* modavd_fg_run(Stream* s, const uint8_t* a, const uint8_t* b, int w, int h, size_t sa,
++                             size_t sb, bool cut, float ms, const char** error,
++                             const char** version) noexcept {
++    return modavd_fg_batch(s, a, b, w, h, sa, sb, cut, ms, 2, error, version);
++}
+ }
+
+ extern "C" void* modavd_sr_open() noexcept;
+@@ -58,6 +64,22 @@ extern "C" int modavd_fsr_probe() noexcept {
+         const char *err = "", *version = "";
+         const auto* out = modavd_fg_run(stream, a, b, n, n, n * 4, n * 4, true, 16.67f, &err, &version);
+         if (out && *version && !*err) flags |= 1;
++        // Only advertise 6x after reading five distinct, temporally ordered
++        // images. A moving ramp also detects a missing or aliased slice.
++        if (flags & 1) {
++            for (int i = 0; i < n * n; ++i) {
++                const int value = i % n + (i / n) * 3;
++                std::memset(a + i * 4, value & 255, 3);
++                std::memset(b + i * 4, (value + 12) & 255, 3);
++            }
++            out = modavd_fg_batch(stream, a, b, n, n, n * 4, n * 4, true, 16.67f, 6, &err, &version);
++            bool valid = out && !*err;
++            for (int i = 0; i < 5 && valid; ++i) {
++                const auto* pixel = out + n * n * 4 * i + 4 * (n * n / 2 + n / 2);
++                valid = std::abs(int(pixel[0]) - (2 + i * 2)) <= 1 && pixel[3] == 255;
++            }
++            if (valid) flags |= 4;
++        }
+         modavd_fg_close(stream);
+     }
+     if (auto* sr = modavd_sr_open()) {
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/build.py b/android/android-ui/apps/fishtank/linux/fsr/build.py
+index 49927ce..54f33d9 100644
+--- a/android/android-ui/apps/fishtank/linux/fsr/build.py
++++ b/android/android-ui/apps/fishtank/linux/fsr/build.py
+@@ -53,6 +53,23 @@ def prepare_sdk(root):
+     change(header, "rw_output[iPxPos], rw_inpainting_mask", "rw_output[iPxPos].rgb, rw_inpainting_mask")
+     change(header, "rw_output[iPxPos] = val.rgb;", "rw_output[iPxPos] = FfxFloat32x4(val.rgb, 1.0);")
+
++    # Linux-only multi-phase extension of the SDK's interpolation pass.
++    # Pass the slice count via one reserved constant. Keep the SDK layout,
++    # all other shader dispatches and the normal midpoint path unchanged.
++    fi = fg / "internal/ffx_frameinterpolation.cpp"
++    change(fi, "static void scheduleDispatch(", "extern thread_local uint32_t modavdSlices;\n"
++           "static void scheduleDispatch(")
++    change(fi, "jobDescriptor.dimensions[2] = 1;",
++           "jobDescriptor.dimensions[2] = pipeline == &context->pipelineFiScfi ? modavdSlices : 1;")
++    change(fi, "contextPrivate->constants.colorRectBase[0] = params->interpolationRect.left;",
++           "contextPrivate->constants._pad2[0] = modavdSlices;\n"
++           "    contextPrivate->constants.colorRectBase[0] = params->interpolationRect.left;")
++    shader = fg / "internal/shaders/ffx_frameinterpolation_pass.hlsl"
++    change(shader, "#ifndef FFX_FRAMEINTERPOLATION_THREAD_GROUP_WIDTH\n#define FFX_FRAMEINTERPOLATION_THREAD_GROUP_WIDTH",
++           (code / "multi.hlsl").read_text() + "\n#ifndef FFX_FRAMEINTERPOLATION_THREAD_GROUP_WIDTH\n#define FFX_FRAMEINTERPOLATION_THREAD_GROUP_WIDTH")
++    change(shader, "FfxInt32x2 iPxPos : SV_DispatchThreadID", "FfxInt32x3 iPxPos : SV_DispatchThreadID")
++    change(shader, "computeFrameinterpolation(iPxPos);", "modavdInterpolate(iPxPos);")
++
+
+ parser = argparse.ArgumentParser(description=__doc__)
+ parser.add_argument("sdk", type=Path, help="FidelityFX-SDK v2.4.0 Kits/FidelityFX directory")
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/exports.map b/android/android-ui/apps/fishtank/linux/fsr/exports.map
+index 31015e1..90286d8 100644
+--- a/android/android-ui/apps/fishtank/linux/fsr/exports.map
++++ b/android/android-ui/apps/fishtank/linux/fsr/exports.map
+@@ -1 +1 @@
+-{ global: modavd_fg_open; modavd_fg_close; modavd_fg_run; modavd_sr_open; modavd_sr_close; modavd_sr_run; modavd_fsr_probe; local: *; };
++{ global: modavd_fg_open; modavd_fg_close; modavd_fg_run; modavd_fg_batch; modavd_sr_open; modavd_sr_close; modavd_sr_run; modavd_fsr_probe; local: *; };
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/fsr_display_plane_provider.h b/android/android-ui/apps/fishtank/linux/fsr/fsr_display_plane_provider.h
+index 2ff23dc..437a0d2 100644
+--- a/android/android-ui/apps/fishtank/linux/fsr/fsr_display_plane_provider.h
++++ b/android/android-ui/apps/fishtank/linux/fsr/fsr_display_plane_provider.h
+@@ -19,7 +19,8 @@ public:
+     // the pair itself is separately rejected.
+     bool generate(const uint8_t* previousRGBA,const uint8_t* currentRGBA,
+                   int width,int height,size_t stridePrev,size_t strideCurrent,
+-                  bool discontinuity,float frameTimeMs,std::vector<uint8_t>& outputRGBA);
++                  bool discontinuity,float frameTimeMs,std::vector<uint8_t>& outputRGBA,
++                  int multiplier = 2);
+     const std::string& error() const;
+     const std::string& version() const;
+ private:
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/multi.hlsl b/android/android-ui/apps/fishtank/linux/fsr/multi.hlsl
+new file mode 100644
+index 0000000..05b0335
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/multi.hlsl
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: MIT
++// The display plane has no game depth or motion vectors. Reuse the FSR
++// midpoint field for all phases. Only the interpolation pass has multiple
++// Z workgroups. Preparation, optical flow and history advance once per pair.
++void modavdInterpolate(int3 id)
++{
++    const int2 size = DisplaySize();
++    if (any(id.xy >= size)) return;
++    const int count = _pad2.x;
++    if (count <= 1) {
++        computeFrameinterpolation(id.xy);
++        return;
++    }
++
++    const float phase = float(id.z + 1) / float(count + 1);
++    const float2 uv = (float2(id.xy) + 0.5f) / size;
++    float3 current = LoadCurrentBackbuffer(id.xy).rgb;
++    float3 color = current;
++    if (FrameIndexSinceLastReset() > 0) {
++        const float3 previous = LoadPreviousBackbuffer(id.xy).rgb;
++        VectorFieldEntry center;
++        SampleOpticalFlowMotionVectorField(uv, center);
++        // Vectors point from the midpoint to the earlier anchor. Estimate
++        // where the same material was at the midpoint, then sample again.
++        float2 midpoint = uv + (2 * phase - 1) * center.fMotionVector;
++        VectorFieldEntry projected;
++        SampleOpticalFlowMotionVectorField(midpoint, projected);
++        float2 motion = 2 * projected.fMotionVector;
++        InterpolationSourceColor a = SampleTextureBilinear(false, uv, phase * motion, size);
++        InterpolationSourceColor b = SampleTextureBilinear(true, uv, (phase - 1) * motion, size);
++        float diff = length(previous - current);
++        float err = length(a.fRaw - b.fRaw);
++        // Prefer the stationary estimate over inconsistent motion, especially
++        // on HUD pixels. Never sample outside the source during disocclusion.
++        float trust = saturate((diff - err) * 6) * saturate(min(a.fBilinearWeightSum, b.fBilinearWeightSum));
++        color = lerp(lerp(previous, current, phase), lerp(a.fRaw, b.fRaw, phase), trust);
++    }
++    // The SDK's later inpainting pass covers only slice zero. Multi-phase
++    // output has already resolved visibility, so request no further fill.
++    if (id.z == 0) StoreFrameinterpolationOutput(id.xy, float4(color, 0));
++    else rw_output[id.xy + int2(0, size.y * id.z)] = float4(color, 1);
++}
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/provider.cpp b/android/android-ui/apps/fishtank/linux/fsr/provider.cpp
+index 8be280f..b975e45 100644
+--- a/android/android-ui/apps/fishtank/linux/fsr/provider.cpp
++++ b/android/android-ui/apps/fishtank/linux/fsr/provider.cpp
+@@ -4,6 +4,9 @@
+ #include "framegeneration/fsr3/include/ffx_provider_fsr3framegeneration.h"
+ #include "framegeneration/include/ffx_framegeneration.h"
+
++// Set on the recording thread just before each dispatch.
++thread_local uint32_t modavdSlices = 1;
++
+ struct FsrDisplayPlaneProvider::Impl {
+     using UINT = uint32_t;
+     Vulkan vk;
+@@ -27,15 +30,17 @@ struct FsrDisplayPlaneProvider::Impl {
+         vk.init();
+         return true;
+     }
+-    void resize(UINT w, UINT h) {
+-        if (context && vk.extent.width == w && vk.extent.height == h) return;
++    void resize(UINT w, UINT h, UINT count) {
++        if (context && vk.extent.width == w && vk.extent.height == h &&
++            vk.output.info.extent.height >= count * h) return;
+         if (context) {
+             check(provider.DestroyContext(&context, alloc), "destroy FG context");
+             context = nullptr;
+         }
+         frameID = 0;
+         lastAnchor.clear();
+-        vk.resize(w, h);
++        // Avoid reallocations when adaptive cadence alternates between factors.
++        vk.resize(w, h, count > 1 ? 5 : 1);
+         backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+         backend.deviceContext = {vk.device, vk.gpu, vkGetDeviceProcAddr};
+         apiVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+@@ -52,7 +57,7 @@ struct FsrDisplayPlaneProvider::Impl {
+     }
+
+     void dispatch(const std::vector<uint8_t>& source, bool reset, float frameTimeMs,
+-                  std::vector<uint8_t>* result) {
++                  std::vector<uint8_t>* result, UINT count = 1) {
+         const UINT w = vk.extent.width, h = vk.extent.height;
+         vk.upload(source);
+         ffxConfigureDescFrameGeneration config{};
+@@ -93,8 +98,9 @@ struct FsrDisplayPlaneProvider::Impl {
+         fg.minMaxLuminance[1] = 1000;
+         fg.generationRect = config.generationRect;
+         fg.frameID = frameID;
++        modavdSlices = count;
+         check(provider.Dispatch(&context, &fg.header), "dispatch FG");
+-        vk.download(result);
++        vk.download(result, count);
+         ++frameID;
+     }
+
+@@ -127,13 +133,15 @@ struct FsrDisplayPlaneProvider::Impl {
+         return n && uint64_t(large) * 100 > uint64_t(n) * 85 && sum > uint64_t(n) * 3 * 96;
+     }
+     bool make(const uint8_t* a, const uint8_t* b, int w, int h, size_t sa, size_t sb, bool cut,
+-              float frameTimeMs, std::vector<uint8_t>& result) {
++              float frameTimeMs, std::vector<uint8_t>& result, int multiplier) {
++        if (multiplier < 2 || multiplier > 6) return false;
++        const auto count = UINT(multiplier - 1);
+         if (failed || !vk.device) return false;
+         if (!std::isfinite(frameTimeMs) || frameTimeMs < 5.f || frameTimeMs > 100.f) return false;
+         if (!a || !b || w < 64 || h < 64 || w > 4096 || h > 4096 || sa < size_t(w) * 4 ||
+             sb < size_t(w) * 4 || sa > SIZE_MAX / size_t(h) || sb > SIZE_MAX / size_t(h))
+             return false;
+-        resize(UINT(w), UINT(h));
++        resize(UINT(w), UINT(h), count);
+         // Use the exact last uploaded pixels as the previous input. Compare
+         // row contents (never padding) even when Qt reports a cache hit.
+         const size_t rowBytes = size_t(w) * 4;
+@@ -152,8 +160,16 @@ struct FsrDisplayPlaneProvider::Impl {
+             return false;
+         }
+         if (!continuous) dispatch(reference, true, frameTimeMs, nullptr);
+-        dispatch(current, false, frameTimeMs, &result);
+-        const bool novel = !sameRgb(result, reference) && !sameRgb(result, current);
++        dispatch(current, false, frameTimeMs, &result, count);
++        bool novel = true;
++        const size_t bytes = size_t(w) * h * 4;
++        // Opaque RGBA anchors and slices. Reject reset frames and duplicate slots.
++        for (UINT i = 0; i < count && novel; ++i) {
++            const auto* slot = result.data() + i * bytes;
++            novel = std::memcmp(slot, reference.data(), bytes) && std::memcmp(slot, current.data(), bytes) &&
++                    (!i || std::memcmp(slot, slot - bytes, bytes));
++        }
++        if (count == 1) novel = !sameRgb(result, reference) && !sameRgb(result, current);
+         // Retain the current upload without a second full-frame copy.
+         lastAnchor.swap(current);
+         if (!novel) {
+@@ -177,10 +193,10 @@ bool FsrDisplayPlaneProvider::initialize(const std::wstring& d) {
+ }
+ bool FsrDisplayPlaneProvider::generate(const uint8_t* a, const uint8_t* b, int w, int h, size_t sa,
+                                        size_t sb, bool cut, float frameTimeMs,
+-                                       std::vector<uint8_t>& output) {
++                                       std::vector<uint8_t>& output, int multiplier) {
+     output.clear();
+     try {
+-        return p->make(a, b, w, h, sa, sb, cut, frameTimeMs, output);
++        return p->make(a, b, w, h, sa, sb, cut, frameTimeMs, output, multiplier);
+     } catch (const std::exception& e) {
+         p->failure = e.what();
+         p->failed = true;
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/vulkan.h b/android/android-ui/apps/fishtank/linux/fsr/vulkan.h
+index dbbda6c..02e4cbb 100644
+--- a/android/android-ui/apps/fishtank/linux/fsr/vulkan.h
++++ b/android/android-ui/apps/fishtank/linux/fsr/vulkan.h
+@@ -156,11 +156,12 @@ struct Vulkan {
+         throw std::runtime_error("No suitable Vulkan memory type");
+     }
+
+-    void create(Plane& plane, VkFormat format, VkImageUsageFlags usage) {
++    void create(Plane& plane, VkFormat format, VkImageUsageFlags usage, uint32_t layers = 1) {
+         auto& info = plane.info;
+         info.imageType = VK_IMAGE_TYPE_2D;
+         info.format = format;
+         info.extent = extent;
++        info.extent.height *= layers;
+         info.mipLevels = info.arrayLayers = 1;
+         info.samples = VK_SAMPLE_COUNT_1_BIT;
+         info.usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+@@ -215,7 +216,10 @@ struct Vulkan {
+         check(vkMapMemory(device, memory, 0, info.size, 0, &mapped), "map staging buffer");
+     }
+
+-    void resize(uint32_t w, uint32_t h) {
++    void resize(uint32_t w, uint32_t h, uint32_t layers) {
++        VkPhysicalDeviceProperties props{};
++        vkGetPhysicalDeviceProperties(gpu, &props);
++        if (h * layers > props.limits.maxImageDimension2D) throw std::runtime_error("FG image too tall");
+         clear();
+         extent = {w, h, 1};
+         create(color, VK_FORMAT_R8G8B8A8_UNORM,
+@@ -223,8 +227,8 @@ struct Vulkan {
+         create(depth, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+         create(motion, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+         create(output, VK_FORMAT_R8G8B8A8_UNORM,
+-               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+-        createStaging(w, h);
++               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, layers);
++        createStaging(w, h * layers);
+         begin();
+         for (auto plane : {&depth, &motion}) {
+             VkClearColorValue value{};
+@@ -251,12 +255,13 @@ struct Vulkan {
+         transition(color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+     }
+-    void download(std::vector<uint8_t>* result) {
++    void download(std::vector<uint8_t>* result, uint32_t layers) {
+         if (result) {
+             transition(output, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+             VkBufferImageCopy region{};
+             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+             region.imageExtent = extent;
++            region.imageExtent.height *= layers;
+             vkCmdCopyImageToBuffer(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1,
+                                    &region);
+             transition(output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+@@ -264,7 +269,7 @@ struct Vulkan {
+         finish();
+         if (result) {
+             const auto* bytes = static_cast<const uint8_t*>(mapped);
+-            result->assign(bytes, bytes + size_t(extent.width) * extent.height * 4);
++            result->assign(bytes, bytes + size_t(extent.width) * extent.height * 4 * layers);
+         }
+     }
+ };
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 2904aa3..776cea8 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -570,8 +570,8 @@ int main(int argc, char* argv[]) {
+         QLibrary lib(path + QStringLiteral("/lib64/libmodavd-fsr.so"));
+         auto probe = reinterpret_cast<int (*)()>(lib.resolve("modavd_fsr_probe"));
+         const int bits = probe ? probe() : 0;
+-        std::printf(R"({"schema":1,"fsr":{"available":%s,"max_multiplier":2},"fsr1":%s})" "\n",
+-                    bits & 1 ? "true" : "false", bits & 2 ? "true" : "false");
++        std::printf(R"({"schema":1,"fsr":{"available":%s,"max_multiplier":%d},"fsr1":%s})" "\n",
++                    bits & 1 ? "true" : "false", bits & 4 ? 6 : 2, bits & 2 ? "true" : "false");
+         return 0;
+     }
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+index c0c7903..6a9dfdf 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+@@ -23,19 +23,16 @@ int spatialTarget() {
+     if (value == "2160p") return 2160;
+     return 0;
+ }
+-int opticalFlowLimit() {
+-    if (qgetenv("MODAVD_HOST_FRAME_GENERATION") != "1" ||
+-        qgetenv("MODAVD_HOST_FRAME_GENERATION_NVOF") != "1" ||
+-        qgetenv("MODAVD_HOST_FRAME_GENERATION_FSR") == "1") return 0;
+-    int value = qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER");
++int generationLimit() {
++    if (qgetenv("MODAVD_HOST_FRAME_GENERATION") != "1") return 0;
++    const bool nvof = qgetenv("MODAVD_HOST_FRAME_GENERATION_NVOF") == "1";
++    const bool fsr = qgetenv("MODAVD_HOST_FRAME_GENERATION_FSR") == "1";
++    if (nvof == fsr) return 0;
++    if (fsr && qgetenv("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER").isEmpty()) return 2;
++    const int value = qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER");
+     return value >= 2 && value <= 6 ? value : 0;
+ }
+-bool interpolationRequested() {
+-    if (opticalFlowLimit()) return true;
+-    const auto factor = qgetenv("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER");
+-    return qgetenv("MODAVD_HOST_FRAME_GENERATION") == "1" &&
+-           qgetenv("MODAVD_HOST_FRAME_GENERATION_FSR") == "1" && (factor.isEmpty() || factor == "2");
+-}
++bool interpolationRequested() { return generationLimit() != 0; }
+ }  // namespace
+ bool HostFrameGeneration::requested() { return interpolationRequested() || spatialTarget() != 0; }
+
+@@ -45,7 +42,10 @@ HostFrameGeneration::HostFrameGeneration(Present present, Visible visible,
+       mVisible(std::move(visible)),
+       mDisplayInterval(std::move(displayInterval)) {
+     mClock.start();
+-    mFlowCap = opticalFlowLimit();
++    const int limit = generationLimit();
++    mOptical = limit && qgetenv("MODAVD_HOST_FRAME_GENERATION_NVOF") == "1";
++    // Keep the old fixed midpoint scheduler for legacy FSR 2x.
++    mAdaptiveCap = mOptical || limit > 2 ? limit : 0;
+     mTraceFrames = qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_TRACE_FRAMES") == 1;
+     mDeadline.setSingleShot(true);
+     mMiddleTimer.setSingleShot(true);
+@@ -126,12 +126,14 @@ void HostFrameGeneration::drain() {
+ void HostFrameGeneration::workerLoop() {
+     HostFrameInterpolator backend;  // Context and GPU resources live here.
+     HostOpticalFlow flow;
+-    if (mFlowCap ? !flow.init() : !backend.initialize()) {
++    if (mOptical ? !flow.init() : !backend.initialize()) {
+         qWarning() << "Host frame generation backend unavailable; originals only:"
+                    << backend.lastError();
+         return;
+     }
+-    if (mFlowCap) qInfo() << "Host NVOF initialized, adaptive limit" << mFlowCap;
++    if (mAdaptiveCap)
++        qInfo() << (mOptical ? "Host NVOF initialized, adaptive limit" : "Host FSR initialized, adaptive limit")
++                << mAdaptiveCap;
+     QMetaObject::invokeMethod(this, [this] { mReady = true; }, Qt::QueuedConnection);
+     // Keep a single working size per source. Rebuilding the Vulkan context
+     // in response to fluctuating GPU load can also stall the guest renderer.
+@@ -147,11 +149,10 @@ void HostFrameGeneration::workerLoop() {
+         QElapsedTimer work;
+         work.start();
+         std::vector<QImage> generated;
+-        if (mFlowCap) {
++        if (mOptical) {
+             generated = flow.batch(job.previous, job.current, job.factor);
+         } else {
+-            generated.push_back(backend.interpolate(job.previous, job.current, 0.5f,
+-                                                     float(job.periodNs) / float(ms)));
++            generated = backend.batch(job.previous, job.current, job.factor, float(job.periodNs) / float(ms));
+         }
+         const qint64 workNs = work.nsecsElapsed();
+         QMetaObject::invokeMethod(
+@@ -275,7 +276,7 @@ void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
+         // A single stall should not turn interpolation back on.
+         // A user cap of 2x limits output only. Clipping the *input* clock to
+         // two refreshes would classify every 30 FPS original as a long stall.
+-        const auto sample = std::min(period, mFlowCap ? std::max(50 * ms, 6 * displayInterval)
++        const auto sample = std::min(period, mAdaptiveCap ? std::max(50 * ms, 6 * displayInterval)
+                                                        : 4 * displayInterval);
+         mCadenceNs = mCadenceNs ? (7 * mCadenceNs + sample) / 8 : sample;
+         if (mCadenceNs * 100 < displayInterval * 185) mDirect = true;
+@@ -323,12 +324,12 @@ void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
+     mPending = owned;
+     mSlot = 1;
+     mFactor = 2;
+-    if (mFlowCap && displayInterval > 0 && mCadenceNs > 0) {
++    if (mAdaptiveCap && displayInterval > 0 && mCadenceNs > 0) {
+         // Carry the fractional refresh count across pairs. At 60 -> 144 Hz,
+         // use twelve presentation slots per five originals, not a forced 3x.
+         if (mLastRefresh != displayInterval || !mPeriod) mRefreshRemainder = displayInterval / 2;
+         mLastRefresh = displayInterval;
+-        const qint64 budget = std::clamp(mCadenceNs, 2 * displayInterval, mFlowCap * displayInterval);
++        const qint64 budget = std::clamp(mCadenceNs, 2 * displayInterval, mAdaptiveCap * displayInterval);
+         const qint64 slotBudget = budget + mRefreshRemainder;
+         mFactor = int(slotBudget / displayInterval);
+         mRefreshRemainder = slotBudget % displayInterval;
+@@ -353,7 +354,7 @@ void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
+     // scheduling budget, not monitor scanout verification.
+     mMinDwell = std::max<qint64>(
+         ms, std::min(mPeriod / 2, displayInterval > 0 ? displayInterval * 85 / 100 : mPeriod / 3));
+-    if (mFlowCap)
++    if (mAdaptiveCap)
+         mMinDwell = std::max(ms, std::min(mPeriod / mFactor, displayInterval) * 65 / 100);
+     mArrival = sourceArrivalNs;
+     ++mSubmitted;
+@@ -391,7 +392,7 @@ void HostFrameGeneration::result(uint64_t serial, std::vector<QImage> generated,
+     const auto size = interpolationSize(mPending.size());
+     if (!mVisible() || generated.size() != size_t(mFactor - 1) ||
+         std::any_of(generated.begin(), generated.end(), [&](const QImage& frame) {
+-            return frame.isNull() || frame.size() != size || (!mFlowCap && frame == mPrevious);
++            return frame.isNull() || frame.size() != size || (!mAdaptiveCap && frame == mPrevious);
+         })) {
+         ++mInvalid;
+         flush();
+@@ -455,8 +456,10 @@ void HostFrameGeneration::notePaint(const QImage& drawn, bool covered) {
+             mCoveredPaints += covered;
+         }
+         if (mPublishedGenerated) {
+-            if (mFlowCap && !mGeneratedPaints && mLastRefresh > 0)
+-                qInfo() << "Host NVOF intermediate painted, display Hz" << 1e9 / mLastRefresh;
++            if (mAdaptiveCap && !mGeneratedPaints && mLastRefresh > 0)
++                qInfo() << (mOptical ? "Host NVOF intermediate painted, display Hz"
++                                     : "Host FSR intermediate painted, display Hz")
++                        << 1e9 / mLastRefresh;
+             ++mGeneratedPaints;
+         } else {
+             ++mRealPaints;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+index 45fc98a..327a9cf 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+@@ -90,7 +90,8 @@ class HostFrameGeneration final : public QObject {
+     LatestFrameMailbox<StampedFrame> mInput;
+     QImage mPrevious, mPending;
+     std::vector<QImage> mBatch;
+-    int mFlowCap = 0, mFactor = 2, mSlot = 1;
++    bool mOptical = false;
++    int mAdaptiveCap = 0, mFactor = 2, mSlot = 1;
+     qint64 mRefreshRemainder = 0, mLastRefresh = 0;
+     qint64 due() const { return mPeriod * mSlot / mFactor; }
+     qint64 mLastArrival = -1, mArrival = -1, mPeriod = 0, mReportStart = -1;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
+index 3166828..39a123b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
+@@ -21,11 +21,15 @@ struct HostFrameInterpolator::Impl {
+     using Close = void (*)(void*);
+     using Run = const uint8_t* (*)(void*, const uint8_t*, const uint8_t*, int, int, size_t, size_t, bool,
+                                    float, const char**, const char**);
++    using Batch = const uint8_t* (*)(void*, const uint8_t*, const uint8_t*, int, int, size_t, size_t, bool,
++                                     float, int, const char**, const char**);
++    Batch multi = nullptr;
+     Close close = nullptr;
+     Run run = nullptr;
+     ~Impl() {
+         if (fsr) close(fsr);
+     }
++    int highestMultiplier = 2;
+     QImage lastInput;
+     qint64 fsrLastCurrentKey = 0;
+     bool fsrWarned = false, fsrVersionReported = false;
+@@ -42,6 +46,7 @@ bool HostFrameInterpolator::initialize() {
+     auto open = reinterpret_cast<Impl::Open>(m->library.resolve("modavd_fg_open"));
+     m->close = reinterpret_cast<Impl::Close>(m->library.resolve("modavd_fg_close"));
+     m->run = reinterpret_cast<Impl::Run>(m->library.resolve("modavd_fg_run"));
++    m->multi = reinterpret_cast<Impl::Batch>(m->library.resolve("modavd_fg_batch"));
+     if (!open || !m->run || !m->close || !(m->fsr = open())) {
+         m->error = m->library.errorString();
+         return false;
+@@ -54,9 +59,16 @@ bool HostFrameInterpolator::initialize() {
+ }
+ QImage HostFrameInterpolator::interpolate(const QImage& a, const QImage& b, float fraction,
+                                           float frameTimeMs) {
++    if (fraction != 0.5f) return {};
++    auto frames = batch(a, b, 2, frameTimeMs);
++    return frames.empty() ? QImage{} : std::move(frames.front());
++}
++std::vector<QImage> HostFrameInterpolator::batch(const QImage& a, const QImage& b, int factor,
++                                                float frameTimeMs) {
+ #ifdef MODAVD_LINUX_VULKAN_FSR
+     // Explicit FSR never falls through to the custom block match or NVIDIA OF.
+-    if (!m->fsr || a.isNull() || b.isNull() || a.size() != b.size() || fraction != 0.5f ||
++    if (!m->fsr || a.isNull() || b.isNull() || a.size() != b.size() || factor < 2 || factor > 6 ||
++        (factor > 2 && !m->multi) ||
+         !std::isfinite(frameTimeMs) || frameTimeMs <= 0.0f || a == b)
+         return {};
+     // The previous job's immutable current frame becomes this job's first
+@@ -70,9 +82,13 @@ QImage HostFrameInterpolator::interpolate(const QImage& a, const QImage& b, floa
+     m->lastInput = rb;
+     const char* error = "";
+     const char* version = "";
+-    const auto* generated = m->run(m->fsr, ra.constBits(), rb.constBits(), ra.width(), ra.height(),
+-                                   size_t(ra.bytesPerLine()), size_t(rb.bytesPerLine()), discontinuity,
+-                                   frameTimeMs, &error, &version);
++    const auto* generated =
++        factor == 2
++            ? m->run(m->fsr, ra.constBits(), rb.constBits(), ra.width(), ra.height(),
++                     ra.bytesPerLine(), rb.bytesPerLine(), discontinuity, frameTimeMs, &error, &version)
++            : m->multi(m->fsr, ra.constBits(), rb.constBits(), ra.width(), ra.height(),
++                       ra.bytesPerLine(), rb.bytesPerLine(), discontinuity, frameTimeMs, factor,
++                       &error, &version);
+     if (!m->fsrVersionReported && *version) {
+         qInfo() << "Host FG actual AMD FSR context" << QString::fromUtf8(version)
+                 << "host-flat-plane inputs" << a.size() << "working size" << rb.size();
+@@ -92,34 +108,43 @@ QImage HostFrameInterpolator::interpolate(const QImage& a, const QImage& b, floa
+         return {};
+     }
+     m->fsrLastCurrentKey = b.cacheKey();
+-    const QImage borrowed(generated, ra.width(), ra.height(), ra.width() * 4, QImage::Format_RGBA8888);
+-    // Unique means unique RGB content, not just an alpha-channel change.
+-    bool sameA = true, sameB = true;
+-    for (int y = 0; y < ra.height() && (sameA || sameB); ++y) {
+-        const uchar* q = borrowed.constScanLine(y);
+-        const uchar* pa = ra.constScanLine(y);
+-        const uchar* pb = rb.constScanLine(y);
+-        for (int x = 0; x < ra.width() && (sameA || sameB); ++x) {
+-            sameA = sameA && !std::memcmp(q + 4 * x, pa + 4 * x, 3);
+-            sameB = sameB && !std::memcmp(q + 4 * x, pb + 4 * x, 3);
++    std::vector<QImage> output;
++    const size_t stride = size_t(ra.width()) * ra.height() * 4;
++    for (int slot = 0; slot < factor - 1; ++slot) {
++        const QImage borrowed(generated + slot * stride, ra.width(), ra.height(), ra.width() * 4, QImage::Format_RGBA8888);
++        // Unique means unique RGB content, not just an alpha-channel change.
++        bool sameA = true, sameB = true;
++        for (int y = 0; y < ra.height() && (sameA || sameB); ++y) {
++            const uchar* q = borrowed.constScanLine(y);
++            const uchar* pa = ra.constScanLine(y);
++            const uchar* pb = rb.constScanLine(y);
++            for (int x = 0; x < ra.width() && (sameA || sameB); ++x) {
++                sameA = sameA && !std::memcmp(q + 4 * x, pa + 4 * x, 3);
++                sameB = sameB && !std::memcmp(q + 4 * x, pb + 4 * x, 3);
++            }
+         }
+-    }
+-    if (sameA || sameB) return {};
+-    // A failed/blank output must not be presented as a generated frame.
+-    bool outputBlack = true, anchorBlack = true;
+-    for (int y = 0; y < 8; ++y)
+-        for (int x = 0; x < 8; ++x) {
+-            const int sx = x * (ra.width() - 1) / 7, sy = y * (ra.height() - 1) / 7;
+-            outputBlack = outputBlack && !(borrowed.pixel(sx, sy) & 0xffffffu);
+-            anchorBlack =
+-                anchorBlack && !(ra.pixel(sx, sy) & 0xffffffu) && !(rb.pixel(sx, sy) & 0xffffffu);
++        if (sameA || sameB) return {};
++        // A failed/blank output must not be presented as a generated frame.
++        bool outputBlack = true, anchorBlack = true;
++        for (int y = 0; y < 8; ++y)
++            for (int x = 0; x < 8; ++x) {
++                const int sx = x * (ra.width() - 1) / 7, sy = y * (ra.height() - 1) / 7;
++                outputBlack = outputBlack && !(borrowed.pixel(sx, sy) & 0xffffffu);
++                anchorBlack =
++                    anchorBlack && !(ra.pixel(sx, sy) & 0xffffffu) && !(rb.pixel(sx, sy) & 0xffffffu);
++            }
++        if (outputBlack && !anchorBlack) {
++            m->fsrLastCurrentKey = 0;
++            return {};
+         }
+-    if (outputBlack && !anchorBlack) {
+-        m->fsrLastCurrentKey = 0;
+-        return {};
++        // Copy each slice while the plugin still owns the complete batch.
++        output.push_back(borrowed.convertToFormat(QImage::Format_RGB32));
++    }
++    if (factor > m->highestMultiplier) {
++        m->highestMultiplier = factor;
++        qInfo() << "Host FSR multi-phase batch, intermediate frames" << factor - 1;
+     }
+-    // Detach from Vulkan on the worker and prepare the native Qt paint format.
+-    return borrowed.convertToFormat(QImage::Format_RGB32);
++    return output;
+ #else
+     return {};
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
+index 1785435..53f74d7 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
+@@ -2,6 +2,7 @@
+ // Copyright 2026 wess09
+ #pragma once
+ #include <memory>
++#include <vector>
+ #include <QImage>
+ #include <QString>
+
+@@ -17,6 +18,7 @@ class HostFrameInterpolator final {
+     bool initialize();
+     QImage interpolate(const QImage& a, const QImage& b, float fraction = 0.5f,
+                        float frameTimeMs = 16.667f);
++    std::vector<QImage> batch(const QImage& a, const QImage& b, int factor, float frameTimeMs);
+     QString lastError() const;
+
+    private:

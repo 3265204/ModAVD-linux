@@ -1,0 +1,772 @@
+From 7b5ee68f5fa24d90300a516db3542a644abdb0a9 Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:12:54 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E4=B8=BA=20Next=20=E7=AA=97=E5=8F=A3?=
+ =?UTF-8?q?=E6=8E=A5=E5=85=A5=20NVIDIA=20=E5=85=89=E6=B5=81=E5=92=8C?=
+ =?UTF-8?q?=E8=87=AA=E9=80=82=E5=BA=94=E5=A4=9A=E5=B8=A7=E6=8F=92=E5=80=BC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../apps/fishtank/linux/fsr/manifest.py       |   3 +
+ .../linux/nvof/NVIDIA-Optical-Flow-NOTICE.txt |  28 +++
+ .../apps/fishtank/linux/nvof/build.py         |  38 +++
+ .../apps/fishtank/linux/nvof/optical.cpp      | 221 ++++++++++++++++++
+ .../apps/fishtank/linux/nvof/warp.cu          |  59 +++++
+ android/android-ui/apps/fishtank/main.cpp     |  10 +
+ .../android/skin/qt/host-frame-generation.cpp |  89 +++++--
+ .../android/skin/qt/host-frame-generation.h   |  10 +-
+ .../src/android/skin/qt/host-optical-flow.h   |  70 ++++++
+ 9 files changed, 506 insertions(+), 22 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/linux/nvof/NVIDIA-Optical-Flow-NOTICE.txt
+ create mode 100644 android/android-ui/apps/fishtank/linux/nvof/build.py
+ create mode 100644 android/android-ui/apps/fishtank/linux/nvof/optical.cpp
+ create mode 100644 android/android-ui/apps/fishtank/linux/nvof/warp.cu
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-optical-flow.h
+
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/manifest.py b/android/android-ui/apps/fishtank/linux/fsr/manifest.py
+index f11c7fb..bb84634 100644
+--- a/android/android-ui/apps/fishtank/linux/fsr/manifest.py
++++ b/android/android-ui/apps/fishtank/linux/fsr/manifest.py
+@@ -23,5 +23,8 @@ manifest = {
+     "sha256": digest(root / "fishtank"),
+     "fsr_vulkan_sha256": digest(root / "lib64" / "libmodavd-fsr.so"),
+ }
++optical = root / "lib64" / "libmodavd-nvof.so"
++if optical.exists():
++    manifest["nvof_sha256"] = digest(optical)
+ with (root / "host-frame-generation.json").open("x", encoding="utf-8") as output:
+     print(json.dumps(manifest, indent=2), file=output)
+diff --git a/android/android-ui/apps/fishtank/linux/nvof/NVIDIA-Optical-Flow-NOTICE.txt b/android/android-ui/apps/fishtank/linux/nvof/NVIDIA-Optical-Flow-NOTICE.txt
+new file mode 100644
+index 0000000..6f083a2
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/nvof/NVIDIA-Optical-Flow-NOTICE.txt
+@@ -0,0 +1,28 @@
++/*
++* Copyright(c) 2020, NVIDIA CORPORATION.All rights reserved.
++*
++* Redistribution and use in source and binary forms, with or without
++* modification, are permitted provided that the following conditions are met :
++*
++* 1. Redistributions of source code must retain the above copyright notice, this
++*    list of conditions and the following disclaimer.
++*
++* 2. Redistributions in binary form must reproduce the above copyright notice,
++*    this list of conditions and the following disclaimer in the documentation
++*    and / or other materials provided with the distribution.
++*
++* 3. Neither the name of the copyright holder nor the names of its
++*    contributors may be used to endorse or promote products derived from
++*    this software without specific prior written permission.
++*
++* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++* AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++* IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++* DISCLAIMED.IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++* DAMAGES(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++* OR TORT(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++*/
+diff --git a/android/android-ui/apps/fishtank/linux/nvof/build.py b/android/android-ui/apps/fishtank/linux/nvof/build.py
+new file mode 100644
+index 0000000..444e94c
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/nvof/build.py
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: MIT
++"""Build with official NVIDIA Optical Flow headers, CUDA headers and NVRTC 12."""
++import argparse
++import ctypes as c
++from pathlib import Path
++import os
++import subprocess
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("sdk",type=Path,help="NVIDIAOpticalFlowSDK header directory")
++parser.add_argument("cuda",type=Path,help="CUDA include directory")
++parser.add_argument("out",type=Path)
++parser.add_argument("--nvrtc",default="libnvrtc.so.12")
++args=parser.parse_args()
++here=Path(__file__).resolve().parent
++args.out.mkdir(parents=True,exist_ok=True)
++rt=c.CDLL(args.nvrtc)
++program=c.c_void_p()
++def check(code):
++    if code:
++        raise RuntimeError("nvrtc error %d" % code)
++check(rt.nvrtcCreateProgram(c.byref(program),(here/"warp.cu").read_bytes(),b"warp.cu",0,None,None))
++options=[b"--gpu-architecture=compute_75",b"--use_fast_math"]
++status=rt.nvrtcCompileProgram(program,len(options),(c.c_char_p*len(options))(*options))
++size=c.c_size_t()
++check(rt.nvrtcGetProgramLogSize(program,c.byref(size)))
++log=c.create_string_buffer(size.value)
++check(rt.nvrtcGetProgramLog(program,log))
++if status:
++    raise RuntimeError(log.value.decode())
++check(rt.nvrtcGetPTXSize(program,c.byref(size)))
++ptx=c.create_string_buffer(size.value)
++check(rt.nvrtcGetPTX(program,ptx))
++check(rt.nvrtcDestroyProgram(c.byref(program)))
++(args.out/"warp.inc").write_bytes(b'R"ptx('+ptx.value+b')ptx"\n')
++subprocess.run([os.environ.get("CXX","g++"),"-std=c++17","-O3","-fPIC","-shared","-fvisibility=hidden",
++    "-I",args.sdk,"-I",args.cuda,"-I",args.out,here/"optical.cpp","-l:libcuda.so.1",
++    "-l:libnvidia-opticalflow.so.1","-Wl,-z,defs","-o",args.out/"libmodavd-nvof.so"],check=True)
+diff --git a/android/android-ui/apps/fishtank/linux/nvof/optical.cpp b/android/android-ui/apps/fishtank/linux/nvof/optical.cpp
+new file mode 100644
+index 0000000..977cf32
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/nvof/optical.cpp
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: MIT
++// This C ABI is confined to one worker thread with its own CUDA context.
++#include <nvOpticalFlowCuda.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++namespace {
++const char kernel[] =
++#include "warp.inc"
++    ;
++void check(int status, const char* where) {
++    if (status) {
++        std::fprintf(stderr, "NVOF %s failed (%d)\n", where, status);
++        throw std::runtime_error(where);
++    }
++}
++struct Buffer {
++    NvOFGPUBufferHandle handle{};
++    CUdeviceptr ptr{};
++    unsigned pitch{};
++};
++struct Engine {
++    CUcontext ctx{};
++    NV_OF_CUDA_API_FUNCTION_LIST api{};
++    NvOFHandle of{};
++    Buffer images[2]{}, flows[2]{};
++    CUmodule module{};
++    CUfunction warp{};
++    CUdeviceptr out{}, error{};
++    int width = 0, height = 0;
++    bool failed = false;
++    void init() {
++        check(cuInit(0), "CUDA init");
++        CUdevice dev;
++        check(cuDeviceGet(&dev, 0), "GPU");
++        check(cuCtxCreate(&ctx, CU_CTX_SCHED_BLOCKING_SYNC, dev), "create context");
++        check(NvOFAPICreateInstanceCuda(NV_OF_API_VERSION, &api), "API");
++        check(cuModuleLoadData(&module, kernel), "load PTX");
++        check(cuModuleGetFunction(&warp, module, "interpolate"), "warp kernel");
++        check(cuMemAlloc(&error, sizeof(unsigned)), "allocate metric");
++    }
++    void clear() {
++        if (!ctx) return;
++        cuCtxSynchronize();
++        for (auto* b : {images, images + 1, flows, flows + 1}) {
++            if (b->handle) api.nvOFDestroyGPUBufferCuda(b->handle);
++            *b = {};
++        }
++        if (of) api.nvOFDestroy(of);
++        of = nullptr;
++        if (out) cuMemFree(out);
++        out = 0;
++        width = height = 0;
++    }
++    ~Engine() {
++        clear();
++        if (error) cuMemFree(error);
++        if (module) cuModuleUnload(module);
++        if (ctx) cuCtxDestroy(ctx);
++    }
++    void create(Buffer& b, bool image) {
++        auto w = unsigned(width), h = unsigned(height);
++        NV_OF_BUFFER_DESCRIPTOR desc{
++            image ? w : (w + 3) / 4, image ? h : (h + 3) / 4,
++            image ? NV_OF_BUFFER_USAGE_INPUT : NV_OF_BUFFER_USAGE_OUTPUT,
++            image ? NV_OF_BUFFER_FORMAT_ABGR8 : NV_OF_BUFFER_FORMAT_SHORT2};
++        check(api.nvOFCreateGPUBufferCuda(of, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &b.handle),
++              "create buffer");
++        NV_OF_CUDA_BUFFER_STRIDE_INFO s{};
++        check(api.nvOFGPUBufferGetStrideInfo(b.handle, &s), "stride");
++        b.pitch = s.strideInfo[0].strideXInBytes;
++        b.ptr = api.nvOFGPUBufferGetCUdeviceptr(b.handle);
++        if (!b.ptr || b.pitch < desc.width * 4) throw std::runtime_error("invalid pitch");
++    }
++    void resize(int w, int h) {
++        if (width == w && height == h) return;
++        clear();
++        width = w;
++        height = h;
++        check(api.nvCreateOpticalFlowCuda(ctx, &of), "create optical flow");
++        NV_OF_INIT_PARAMS params{};
++        params.width = w;
++        params.height = h;
++        params.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
++        params.mode = NV_OF_MODE_OPTICALFLOW;
++        params.perfLevel = NV_OF_PERF_LEVEL_MEDIUM;
++        check(api.nvOFInit(of, &params), "initialize optical flow");
++        for (auto& b : images) create(b, true);
++        for (auto& b : flows) create(b, false);
++        if (images[0].pitch != images[1].pitch || flows[0].pitch != flows[1].pitch)
++            throw std::runtime_error("pitch mismatch");
++        check(cuMemAlloc(&out, size_t(w) * h * 4 * 5), "allocate frames");
++    }
++    void upload(const Buffer& b, const uint8_t* p, size_t stride) {
++        CUDA_MEMCPY2D c{};
++        c.srcMemoryType = CU_MEMORYTYPE_HOST;
++        c.srcHost = p;
++        c.srcPitch = stride;
++        c.dstMemoryType = CU_MEMORYTYPE_DEVICE;
++        c.dstDevice = b.ptr;
++        c.dstPitch = b.pitch;
++        c.WidthInBytes = width * 4;
++        c.Height = height;
++        check(cuMemcpy2D(&c), "upload");
++    }
++    bool run(const uint8_t* a, const uint8_t* b, int w, int h, size_t sa, size_t sb, int factor,
++             uint8_t** results) {
++        if (failed || !a || !b || !results || w < 160 || h < 160 || w > 4096 || h > 4096 ||
++            size_t(w) * h > 4096 * 2160 || factor < 2 || factor > 6 || sa < size_t(w) * 4 ||
++            sb < size_t(w) * 4)
++            return false;
++        for (int i = 0; i < factor - 1; i++)
++            if (!results[i]) return false;
++        resize(w, h);
++        upload(images[0], a, sa);
++        upload(images[1], b, sb);
++        for (int i = 0; i < 2; ++i) {
++            NV_OF_EXECUTE_INPUT_PARAMS in{};
++            in.inputFrame = images[i].handle;
++            in.referenceFrame = images[1 - i].handle;
++            // The alternating directions must not reuse the opposite temporal history.
++            in.disableTemporalHints = NV_OF_TRUE;
++            NV_OF_EXECUTE_OUTPUT_PARAMS res{};
++            res.outputBuffer = flows[i].handle;
++            check(api.nvOFExecute(of, &in, &res), "execute");
++        }
++        check(cuCtxSynchronize(), "flow complete");
++        check(cuMemsetD32(error, 0, 1), "reset metric");
++        void* args[] = {&images[0].ptr,
++                        &images[1].ptr,
++                        &flows[0].ptr,
++                        &flows[1].ptr,
++                        &images[0].pitch,
++                        &flows[0].pitch,
++                        &w,
++                        &h,
++                        &out,
++                        &factor,
++                        &error};
++        check(cuLaunchKernel(warp, (w + 15) / 16, (h + 15) / 16, factor - 1, 16, 16, 1, 0, nullptr,
++                             args, nullptr),
++              "warp");
++        unsigned sum = 0;
++        check(cuMemcpyDtoH(&sum, error, sizeof(sum)), "read metric");
++        if (sum > unsigned((w + 15) / 16 * ((h + 15) / 16)) * 150) return false;
++        const size_t bytes = size_t(w) * h * 4;
++        for (int i = 0; i < factor - 1; i++)
++            check(cuMemcpyDtoH(results[i], out + i * bytes, bytes), "read frame");
++        return true;
++    }
++};
++}  // namespace
++#define API extern "C" __attribute__((visibility("default")))
++API void* modavd_nvof_open() noexcept {
++    try {
++        auto e = std::make_unique<Engine>();
++        e->init();
++        return e.release();
++    } catch (...) {
++        return nullptr;
++    }
++}
++API void modavd_nvof_close(void* e) noexcept { delete static_cast<Engine*>(e); }
++API int modavd_nvof_run(void* ptr, const uint8_t* a, const uint8_t* b, int w, int h, size_t sa,
++                        size_t sb, int factor, uint8_t** results) noexcept {
++    auto* e = static_cast<Engine*>(ptr);
++    if (!e || e->failed) return -1;
++    try {
++        return e->run(a, b, w, h, sa, sb, factor, results) ? 1 : 0;
++    } catch (...) {
++        e->failed = true;
++        return -1;
++    }
++}
++API int modavd_nvof_probe() noexcept {
++    try {
++        Engine e;
++        e.init();
++        constexpr int w = 320, h = 192, bytes = w * h * 4;
++        std::vector<uint8_t> a(bytes), b(bytes), out(bytes * 5);
++        uint8_t* result[5];
++        for (int i = 0; i < 5; i++) result[i] = out.data() + bytes * i;
++        // Render a textured pan of twelve pixels. Each intermediate should advance two.
++        auto pixel = [](int x, int y) {
++            unsigned v = (x / 6 + y / 6 * 137) * 2654435769u;
++            v ^= v >> 16;
++            v *= 0x45d9f3bu;
++            v ^= v >> 11;
++            return uint8_t(v >> 16);
++        };
++        for (int y = 0; y < h; y++)
++            for (int x = 0; x < w; x++) {
++                int z = 4 * (y * w + x);
++                for (int c = 0; c < 3; c++) {
++                    a[z + c] = pixel(x + 24, y);
++                    b[z + c] = pixel(x + 12, y);
++                }
++                a[z + 3] = b[z + 3] = 255;
++            }
++        if (!e.run(a.data(), b.data(), w, h, w * 4, w * 4, 6, result)) return 0;
++        for (int i = 0; i < 5; i++) {
++            int total = 0, count = 0;
++            for (int y = 24; y < h - 24; y++)
++                for (int x = 24; x < w - 24; x++) {
++                    int z = 4 * (y * w + x);
++                    if (result[i][z + 3] != 255) return 0;
++                    total += std::abs(int(result[i][z]) - pixel(x + 22 - 2 * i, y));
++                    ++count;
++                }
++            if (total > 16 * count) return 0;
++        }
++        return 6;
++    } catch (...) {
++        return 0;
++    }
++}
+diff --git a/android/android-ui/apps/fishtank/linux/nvof/warp.cu b/android/android-ui/apps/fishtank/linux/nvof/warp.cu
+new file mode 100644
+index 0000000..89e0c0f
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/nvof/warp.cu
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: MIT
++// NVIDIA Optical Flow returns a signed S10.5 vector for each 4x4 cell.
++__device__ inline float2 readFlow(const char* p, int pitch, int x, int y) {
++    const short2 f = ((const short2*)(p + y * pitch))[x];
++    return make_float2(f.x * (1.f / 32), f.y * (1.f / 32));
++}
++__device__ inline float2 blend(float2 a, float2 b, float t) {
++    return make_float2(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
++}
++__device__ inline float2 flow(const char* p, int pitch, float x, float y, int w, int h) {
++    x = fminf((w - 1) / 4, fmaxf(0.f, (x - 1.5f) * .25f));
++    y = fminf((h - 1) / 4, fmaxf(0.f, (y - 1.5f) * .25f));
++    int i = int(x), j = int(y), u = min(i + 1, (w - 1) / 4), v = min(j + 1, (h - 1) / 4);
++    return blend(blend(readFlow(p, pitch, i, j), readFlow(p, pitch, u, j), x - i),
++                 blend(readFlow(p, pitch, i, v), readFlow(p, pitch, u, v), x - i), y - j);
++}
++__device__ inline float3 rgb(const char* p, int pitch, int x, int y) {
++    uchar4 c = ((const uchar4*)(p + y * pitch))[x];
++    return make_float3(c.x, c.y, c.z);
++}
++__device__ inline float3 mixColor(float3 a, float3 b, float t) {
++    return make_float3(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z));
++}
++__device__ inline float3 pixel(const char* p, int pitch, float x, float y, int w, int h) {
++    x = fminf(w - 1, fmaxf(0.f, x));
++    y = fminf(h - 1, fmaxf(0.f, y));
++    int i = int(x), j = int(y), u = min(i + 1, w - 1), v = min(j + 1, h - 1);
++    return mixColor(mixColor(rgb(p, pitch, i, j), rgb(p, pitch, u, j), x - i),
++                    mixColor(rgb(p, pitch, i, v), rgb(p, pitch, u, v), x - i), y - j);
++}
++__device__ inline float delta(float3 a, float3 b) {
++    return fabsf(a.x - b.x) + fabsf(a.y - b.y) + fabsf(a.z - b.z);
++}
++extern "C" __global__ void interpolate(const char* a, const char* b, const char* f, const char* r,
++                                       int pitch, int stride, int w, int h, uchar4* dst, int factor,
++                                       unsigned* error) {
++    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
++    if (x >= w || y >= h) return;
++    const float t = (blockIdx.z + 1.f) / factor;
++    float2 u = flow(f, stride, x, y, w, h), v = flow(r, stride, x, y, w, h);
++    u = flow(f, stride, x - u.x * t, y - u.y * t, w, h);
++    v = flow(r, stride, x - v.x * (1 - t), y - v.y * (1 - t), w, h);
++    float3 p = pixel(a, pitch, x - u.x * t, y - u.y * t, w, h);
++    float3 q = pixel(b, pitch, x - v.x * (1 - t), y - v.y * (1 - t), w, h);
++    float3 prev = rgb(a, pitch, x, y), cur = rgb(b, pitch, x, y);
++    const float residual = delta(p, q);
++    // Sparse compensated difference rejects hard cuts before any frame is delivered.
++    if (blockIdx.z == 0 && !(x % 16) && !(y % 16))
++        atomicAdd(error, (unsigned)fminf(residual, 360.f));
++    float consistency = fabsf(u.x + v.x) + fabsf(u.y + v.y);
++    float3 color = mixColor(p, q, t);
++    // Avoid double edges in occlusions and preserve unmoving overlay pixels.
++    if (consistency > 3.f || residual > 100.f) color = t < .5f ? p : q;
++    if (delta(prev, cur) < 3.f &&
++        (consistency > 1.f || residual > 15.f || (fabsf(u.x) + fabsf(u.y) < .5f)))
++        color = prev;
++    dst[(blockIdx.z * h + y) * w + x] =
++        make_uchar4(color.z + .5f, color.y + .5f, color.x + .5f, 255);
++}
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index f7ce7e8..2904aa3 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -554,6 +554,16 @@ static void syncDisplayModeWithBackend(EmulatorQtWindow* window) {
+
+ int main(int argc, char* argv[]) {
+ #ifdef MODAVD_LINUX_VULKAN_FSR
++    if (argc == 2 && !std::strcmp(argv[1], "--host-nvof-capabilities-json")) {
++        const QString path = QFileInfo(QStringLiteral("/proc/self/exe")).canonicalPath();
++        if (path.isEmpty()) return 1;
++        QLibrary lib(path + QStringLiteral("/lib64/libmodavd-nvof.so"));
++        auto probe = reinterpret_cast<int (*)()>(lib.resolve("modavd_nvof_probe"));
++        int cap = probe ? probe() : 0;
++        std::printf(R"({"schema":1,"nvof":{"available":%s,"max_multiplier":%d}})" "\n",
++                    cap >= 2 ? "true" : "false", cap);
++        return 0;
++    }
+     if (argc == 2 && !std::strcmp(argv[1], "--host-fg-capabilities-json")) {
+         const QString path = QFileInfo(QStringLiteral("/proc/self/exe")).canonicalPath();
+         if (path.isEmpty()) return 1;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+index 2515a34..c0c7903 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+@@ -10,6 +10,7 @@
+ #include <utility>
+ #include "host-frame-size.h"
+ #include "host-spatial.h"
++#include "host-optical-flow.h"
+
+ namespace android::skin {
+ namespace {
+@@ -22,7 +23,15 @@ int spatialTarget() {
+     if (value == "2160p") return 2160;
+     return 0;
+ }
++int opticalFlowLimit() {
++    if (qgetenv("MODAVD_HOST_FRAME_GENERATION") != "1" ||
++        qgetenv("MODAVD_HOST_FRAME_GENERATION_NVOF") != "1" ||
++        qgetenv("MODAVD_HOST_FRAME_GENERATION_FSR") == "1") return 0;
++    int value = qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER");
++    return value >= 2 && value <= 6 ? value : 0;
++}
+ bool interpolationRequested() {
++    if (opticalFlowLimit()) return true;
+     const auto factor = qgetenv("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER");
+     return qgetenv("MODAVD_HOST_FRAME_GENERATION") == "1" &&
+            qgetenv("MODAVD_HOST_FRAME_GENERATION_FSR") == "1" && (factor.isEmpty() || factor == "2");
+@@ -36,6 +45,7 @@ HostFrameGeneration::HostFrameGeneration(Present present, Visible visible,
+       mVisible(std::move(visible)),
+       mDisplayInterval(std::move(displayInterval)) {
+     mClock.start();
++    mFlowCap = opticalFlowLimit();
+     mTraceFrames = qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_TRACE_FRAMES") == 1;
+     mDeadline.setSingleShot(true);
+     mMiddleTimer.setSingleShot(true);
+@@ -115,11 +125,13 @@ void HostFrameGeneration::drain() {
+ }
+ void HostFrameGeneration::workerLoop() {
+     HostFrameInterpolator backend;  // Context and GPU resources live here.
+-    if (!backend.initialize()) {
++    HostOpticalFlow flow;
++    if (mFlowCap ? !flow.init() : !backend.initialize()) {
+         qWarning() << "Host frame generation backend unavailable; originals only:"
+                    << backend.lastError();
+         return;
+     }
++    if (mFlowCap) qInfo() << "Host NVOF initialized, adaptive limit" << mFlowCap;
+     QMetaObject::invokeMethod(this, [this] { mReady = true; }, Qt::QueuedConnection);
+     // Keep a single working size per source. Rebuilding the Vulkan context
+     // in response to fluctuating GPU load can also stall the guest renderer.
+@@ -134,8 +146,13 @@ void HostFrameGeneration::workerLoop() {
+         }
+         QElapsedTimer work;
+         work.start();
+-        QImage generated =
+-            backend.interpolate(job.previous, job.current, 0.5f, float(job.periodNs) / float(ms));
++        std::vector<QImage> generated;
++        if (mFlowCap) {
++            generated = flow.batch(job.previous, job.current, job.factor);
++        } else {
++            generated.push_back(backend.interpolate(job.previous, job.current, 0.5f,
++                                                     float(job.periodNs) / float(ms)));
++        }
+         const qint64 workNs = work.nsecsElapsed();
+         QMetaObject::invokeMethod(
+             this,
+@@ -165,12 +182,14 @@ void HostFrameGeneration::discardHistory() {
+     mMiddleTimer.stop();
+     mRealTimer.stop();
+     if (mSpatial) mSpatial->reset();
+-    mMiddle = QImage();
++    mBatch.clear();
+     mPending = QImage();
+     mPrevious = QImage();
+     mLastArrival = -1;
+     mPeriod = 0;
+     mWasVisible = false;
++    mRefreshRemainder = mLastRefresh = mCadenceNs = 0;
++    mDirect = false;
+     ++mSerial;
+     std::lock_guard<std::mutex> lock(mMutex);
+     mJob.reset();
+@@ -186,7 +205,7 @@ void HostFrameGeneration::flush() {
+     mDeadline.stop();
+     mMiddleTimer.stop();
+     mRealTimer.stop();
+-    mMiddle = QImage();
++    mBatch.clear();
+     ++mSerial;  // Invalidate pending/in-flight computation on timeout or new input.
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+@@ -254,7 +273,10 @@ void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
+         mDirect = false;
+     } else {
+         // A single stall should not turn interpolation back on.
+-        const auto sample = std::min(period, 4 * displayInterval);
++        // A user cap of 2x limits output only. Clipping the *input* clock to
++        // two refreshes would classify every 30 FPS original as a long stall.
++        const auto sample = std::min(period, mFlowCap ? std::max(50 * ms, 6 * displayInterval)
++                                                       : 4 * displayInterval);
+         mCadenceNs = mCadenceNs ? (7 * mCadenceNs + sample) / 8 : sample;
+         if (mCadenceNs * 100 < displayInterval * 185) mDirect = true;
+         if (mDirect && mCadenceNs * 100 >= displayInterval * 194) {
+@@ -299,7 +321,19 @@ void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
+         return;
+     }
+     mPending = owned;
+-    if (paced) {
++    mSlot = 1;
++    mFactor = 2;
++    if (mFlowCap && displayInterval > 0 && mCadenceNs > 0) {
++        // Carry the fractional refresh count across pairs. At 60 -> 144 Hz,
++        // use twelve presentation slots per five originals, not a forced 3x.
++        if (mLastRefresh != displayInterval || !mPeriod) mRefreshRemainder = displayInterval / 2;
++        mLastRefresh = displayInterval;
++        const qint64 budget = std::clamp(mCadenceNs, 2 * displayInterval, mFlowCap * displayInterval);
++        const qint64 slotBudget = budget + mRefreshRemainder;
++        mFactor = int(slotBudget / displayInterval);
++        mRefreshRemainder = slotBudget % displayInterval;
++        mPeriod = std::min(period + 2 * ms, std::max(mCadenceNs, period - 2 * ms));
++    } else if (paced) {
+         // Keep the original slightly ahead of the next predicted arrival.
+         // Bound phase corrections instead of resetting the presentation
+         // clock on each early/late pair. Never queue a second original.
+@@ -319,12 +353,14 @@ void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
+     // scheduling budget, not monitor scanout verification.
+     mMinDwell = std::max<qint64>(
+         ms, std::min(mPeriod / 2, displayInterval > 0 ? displayInterval * 85 / 100 : mPeriod / 3));
++    if (mFlowCap)
++        mMinDwell = std::max(ms, std::min(mPeriod / mFactor, displayInterval) * 65 / 100);
+     mArrival = sourceArrivalNs;
+     ++mSubmitted;
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+         // Exactly one pending pair plus at most one executing pair.
+-        mJob = Job{mSerial, std::move(mPrevious), owned, period};
++        mJob = Job{mSerial, std::move(mPrevious), owned, period, mFactor};
+     }
+     mPrevious = std::move(owned);
+     mCv.notify_one();
+@@ -338,7 +374,7 @@ void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
+     mDeadline.start(delayMs(remaining));
+     report();
+ }
+-void HostFrameGeneration::result(uint64_t serial, QImage generated, qint64 workNs) {
++void HostFrameGeneration::result(uint64_t serial, std::vector<QImage> generated, qint64 workNs) {
+     ++mResults;
+     mWorkNs += workNs;
+     mMaxWorkNs = std::max(mMaxWorkNs, workNs);
+@@ -352,8 +388,11 @@ void HostFrameGeneration::result(uint64_t serial, QImage generated, qint64 workN
+         return;
+     }
+     const qint64 elapsed = mClock.nsecsElapsed() - mArrival;
+-    if (!mVisible() || generated.isNull() || generated.size() != interpolationSize(mPending.size()) ||
+-        generated == mPrevious) {
++    const auto size = interpolationSize(mPending.size());
++    if (!mVisible() || generated.size() != size_t(mFactor - 1) ||
++        std::any_of(generated.begin(), generated.end(), [&](const QImage& frame) {
++            return frame.isNull() || frame.size() != size || (!mFlowCap && frame == mPrevious);
++        })) {
+         ++mInvalid;
+         flush();
+         return;
+@@ -364,10 +403,9 @@ void HostFrameGeneration::result(uint64_t serial, QImage generated, qint64 workN
+         return;
+     }
+     mDeadline.stop();
+-    mMiddle = std::move(generated);
+-    // One source-frame buffer. Near the midpoint after B arrived, show A-B,
+-    // then B at the next source boundary; never publish B followed by A-B.
+-    const qint64 desired = std::min(mPeriod / 2, std::max<qint64>(0, latestMiddle() - ms));
++    mBatch = std::move(generated);
++    // Divide the pending pair into ordered slots. Always end with the original.
++    const qint64 desired = std::min(due(), std::max<qint64>(0, latestMiddle() - ms));
+     // QTimer takes integral milliseconds. Rounding up near the deadline
+     // wastes a ready midpoint, particularly on 120/144 Hz screens.
+     if (desired - elapsed >= ms)
+@@ -380,7 +418,7 @@ void HostFrameGeneration::publishMiddle() {
+         discardHistory();
+         return;
+     }
+-    if (mMiddle.isNull() || mPending.isNull() || !mVisible()) {
++    if (mBatch.empty() || mSlot >= mFactor || mPending.isNull() || !mVisible()) {
+         flush();
+         return;
+     }
+@@ -390,9 +428,17 @@ void HostFrameGeneration::publishMiddle() {
+         flush();
+         return;
+     }
+-    QImage image = std::move(mMiddle);
++    // Skip expired slots instead of bursting queued frames after a stall.
++    while (mSlot + 1 < mFactor && mPeriod * (mSlot + 1) / mFactor <= elapsed + mMinDwell / 2)
++        ++mSlot;
++    QImage image = std::move(mBatch[mSlot - 1]);
++    ++mSlot;
+     publish(image, true);
+-    const qint64 remaining = mPeriod - (mClock.nsecsElapsed() - mArrival);
++    const qint64 remaining = due() - (mClock.nsecsElapsed() - mArrival);
++    if (mSlot < mFactor) {
++        mMiddleTimer.start(int(std::max<qint64>(1, remaining / ms)));
++        return;
++    }
+     if (remaining <= 0)
+         flush();
+     else
+@@ -408,10 +454,13 @@ void HostFrameGeneration::notePaint(const QImage& drawn, bool covered) {
+             observe(mPaintTrace, drawn);
+             mCoveredPaints += covered;
+         }
+-        if (mPublishedGenerated)
++        if (mPublishedGenerated) {
++            if (mFlowCap && !mGeneratedPaints && mLastRefresh > 0)
++                qInfo() << "Host NVOF intermediate painted, display Hz" << 1e9 / mLastRefresh;
+             ++mGeneratedPaints;
+-        else
++        } else {
+             ++mRealPaints;
++        }
+     }
+ }
+ HostFrameGeneration::FrameSample HostFrameGeneration::sample(const QImage& image) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+index ace6eb5..45fc98a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+@@ -15,6 +15,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <thread>
++#include <vector>
+ #include "android/skin/qt/linux-frame-mailbox.h"
+
+ namespace android::skin {
+@@ -43,6 +44,7 @@ class HostFrameGeneration final : public QObject {
+         uint64_t serial;
+         QImage previous, current;
+         qint64 periodNs;
++        int factor;
+     };
+     struct FrameSample {
+         uint64_t hash = 0;
+@@ -53,7 +55,7 @@ class HostFrameGeneration final : public QObject {
+     void drain();
+     void submit(const QImage& frame, qint64 sourceArrivalNs);
+     void workerLoop();
+-    void result(uint64_t serial, QImage generated, qint64 workNs);
++    void result(uint64_t serial, std::vector<QImage> generated, qint64 workNs);
+     void publishMiddle();
+     void flush();
+     void discardHistory();
+@@ -86,7 +88,11 @@ class HostFrameGeneration final : public QObject {
+     std::atomic<uint32_t> mDisplayId{std::numeric_limits<uint32_t>::max()};
+     uint64_t mGuiEpoch = 0;
+     LatestFrameMailbox<StampedFrame> mInput;
+-    QImage mPrevious, mPending, mMiddle;
++    QImage mPrevious, mPending;
++    std::vector<QImage> mBatch;
++    int mFlowCap = 0, mFactor = 2, mSlot = 1;
++    qint64 mRefreshRemainder = 0, mLastRefresh = 0;
++    qint64 due() const { return mPeriod * mSlot / mFactor; }
+     qint64 mLastArrival = -1, mArrival = -1, mPeriod = 0, mReportStart = -1;
+     qint64 mDrawn = 0, mDistinct = 0;
+     qint64 mCadenceNs = 0;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-optical-flow.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-optical-flow.h
+new file mode 100644
+index 0000000..136fbad
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-optical-flow.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <QCoreApplication>
++#include <QDebug>
++#include <QLibrary>
++#include <array>
++#include <vector>
++
++#include "host-frame-size.h"
++
++namespace android::skin {
++class HostOpticalFlow {
++    QLibrary library;
++    using Run = int (*)(void*, const uint8_t*, const uint8_t*, int, int, size_t, size_t, int,
++                        uint8_t**);
++    using Close = void (*)(void*);
++    Run run = nullptr;
++    Close close = nullptr;
++    void* context = nullptr;
++    bool reported = false;
++    QImage last;
++    qint64 key = 0;
++
++   public:
++    bool init() {
++        library.setFileName(QCoreApplication::applicationDirPath() +
++                            QStringLiteral("/lib64/libmodavd-nvof.so"));
++        auto open = reinterpret_cast<void* (*)()>(library.resolve("modavd_nvof_open"));
++        close = reinterpret_cast<Close>(library.resolve("modavd_nvof_close"));
++        run = reinterpret_cast<Run>(library.resolve("modavd_nvof_run"));
++        if (open && close && run) context = open();
++        return context != nullptr;
++    }
++    ~HostOpticalFlow() {
++        if (context) close(context);
++    }
++    std::vector<QImage> batch(const QImage& a, const QImage& b, int factor) {
++        if (!context || a.size() != b.size() || factor < 2 || factor > 6) return {};
++        const auto size = interpolationSize(b.size());
++        if (size.width() < 160 || size.height() < 160 || size.width() > 4096 ||
++            size.height() > 4096 || size.width() * size.height() > 4096 * 2160)
++            return {};
++        const auto left = key == a.cacheKey() && !last.isNull() ? last : interpolationInput(a);
++        const auto right = interpolationInput(b);
++        if (left.isNull() || right.isNull()) return {};
++        last = right;
++        key = b.cacheKey();
++        std::vector<QImage> frames;
++        std::array<uint8_t*, 5> dst{};
++        for (int i = 0; i < factor - 1; i++) {
++            auto& image = frames.emplace_back(size, QImage::Format_RGB32);
++            if (image.isNull() || image.bytesPerLine() != size.width() * 4) return {};
++            dst[i] = image.bits();
++        }
++        int rc = run(context, left.constBits(), right.constBits(), size.width(), size.height(),
++                     left.bytesPerLine(), right.bytesPerLine(), factor, dst.data());
++        if (rc < 0) {
++            qWarning() << "Host NVOF failed, using originals";
++            close(context);
++            context = nullptr;
++        }
++        if (rc != 1) return {};
++        if (!reported) {
++            qInfo() << "Host NVOF active, bidirectional flow on" << size << "first batch" << factor;
++            reported = true;
++        }
++        return frames;
++    }
++};
++}  // namespace android::skin

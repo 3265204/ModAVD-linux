@@ -1,0 +1,2647 @@
+From b36648bc233e4ad38e8eae29393819e04f65f600 Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:38:49 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E4=B8=BA=20Next=20=E7=AA=97=E5=8F=A3?=
+ =?UTF-8?q?=E6=8E=A5=E5=85=A5=20Vulkan=20FSR=20=E8=A1=A5=E5=B8=A7=E5=92=8C?=
+ =?UTF-8?q?=E8=B6=85=E5=88=86=E8=BE=A8=E7=8E=87?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ android/android-ui/CMakeLists.txt             |   3 +
+ .../android-ui/apps/fishtank/linux/attach.cpp |   2 +
+ .../apps/fishtank/linux/fps-badge.h           |  23 +-
+ .../apps/fishtank/linux/fsr/bridge.cpp        |  69 +++
+ .../apps/fishtank/linux/fsr/build.py          |  94 ++++
+ .../apps/fishtank/linux/fsr/compat.h          |  33 ++
+ .../apps/fishtank/linux/fsr/exports.map       |   1 +
+ .../linux/fsr/fsr_display_plane_provider.h    |  28 +
+ .../apps/fishtank/linux/fsr/manifest.py       |  27 +
+ .../apps/fishtank/linux/fsr/miniz.h           |   7 +
+ .../apps/fishtank/linux/fsr/provider.cpp      | 192 +++++++
+ .../apps/fishtank/linux/fsr/shaders.py        | 115 ++++
+ .../apps/fishtank/linux/fsr/spatial.cpp       | 192 +++++++
+ .../apps/fishtank/linux/fsr/spatial.hlsl      |  45 ++
+ .../apps/fishtank/linux/fsr/vulkan.h          | 270 ++++++++++
+ android/android-ui/apps/fishtank/main.cpp     |  18 +
+ .../modules/aemu-ui-qt/CMakeLists.txt         |   6 +
+ .../android/skin/qt/emulator-qt-window.cpp    | 112 +++-
+ .../src/android/skin/qt/emulator-qt-window.h  |  19 +
+ .../android/skin/qt/host-frame-generation.cpp | 503 ++++++++++++++++++
+ .../android/skin/qt/host-frame-generation.h   | 116 ++++
+ .../skin/qt/host-frame-interpolator.cpp       | 126 +++++
+ .../android/skin/qt/host-frame-interpolator.h |  25 +
+ .../src/android/skin/qt/host-frame-size.h     |  79 +++
+ .../src/android/skin/qt/host-spatial.h        | 132 +++++
+ .../src/android/skin/qt/linux-frame-mailbox.h |  58 ++
+ 26 files changed, 2281 insertions(+), 14 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/bridge.cpp
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/build.py
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/compat.h
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/exports.map
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/fsr_display_plane_provider.h
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/manifest.py
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/miniz.h
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/provider.cpp
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/shaders.py
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/spatial.cpp
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/spatial.hlsl
+ create mode 100644 android/android-ui/apps/fishtank/linux/fsr/vulkan.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-size.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-spatial.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/linux-frame-mailbox.h
+
+diff --git a/android/android-ui/CMakeLists.txt b/android/android-ui/CMakeLists.txt
+index 91e84d3..80337d4 100644
+--- a/android/android-ui/CMakeLists.txt
++++ b/android/android-ui/CMakeLists.txt
+@@ -1,5 +1,8 @@
+ # The list of dependencies.
+ prebuilt(QT5)
++if(LINUX_X86_64 AND MODAVD_LINUX_FSR)
++  add_compile_definitions(MODAVD_LINUX_VULKAN_FSR=1)
++endif()
+ message(STATUS "Building UI using Qt ${QT_VERSION_MAJOR}.${QT_VERSION_MINOR}")
+ 
+ # ~~~
+diff --git a/android/android-ui/apps/fishtank/linux/attach.cpp b/android/android-ui/apps/fishtank/linux/attach.cpp
+index 004a3e4..49ac46b 100644
+--- a/android/android-ui/apps/fishtank/linux/attach.cpp
++++ b/android/android-ui/apps/fishtank/linux/attach.cpp
+@@ -96,6 +96,8 @@ MappedDisplay::MappedDisplay(EmulatorQtWindow* parent, QString root, QString ins
+     attachModavdKeymapEditor(bar->keymapButton(),this);
+     new FpsBadge(this, root, instance,
+                  [this] { return display->primaryFrameSequence(); },
++                 [this] { return display->distinctFrameSequence(); },
++                 [this] { return display->paintedFrameSequence(); },
+                  [this] { return keymapContentRect(); });
+     qApp->installEventFilter(this);
+ }
+diff --git a/android/android-ui/apps/fishtank/linux/fps-badge.h b/android/android-ui/apps/fishtank/linux/fps-badge.h
+index 101ab88..a61b595 100644
+--- a/android/android-ui/apps/fishtank/linux/fps-badge.h
++++ b/android/android-ui/apps/fishtank/linux/fps-badge.h
+@@ -15,8 +15,8 @@
+ class FpsBadge final : public QLabel {
+ public:
+     FpsBadge(QWidget* parent, const QString& root, const QString& instance,
+-             std::function<qint64()> read, std::function<QRect()> bounds)
+-        : QLabel(parent), readSequence(std::move(read)), contentRect(std::move(bounds)) {
++             std::function<qint64()> read, std::function<qint64()> unique, std::function<qint64()> paints, std::function<QRect()> bounds)
++        : QLabel(parent), readSequence(std::move(read)), contentRect(std::move(bounds)), readDistinct(std::move(unique)), readPaints(std::move(paints)) {
+         setAttribute(Qt::WA_TransparentForMouseEvents);
+         setFocusPolicy(Qt::NoFocus);
+         setAlignment(Qt::AlignCenter);
+@@ -57,6 +57,8 @@ private:
+             return;
+         }
+         counter = {};
++        distinct = {};
++        painted = {};
+         clock.start();
+         refresh();
+         show();
+@@ -64,13 +66,26 @@ private:
+     }
+     void refresh() {
+         const int fps = counter.sample(readSequence(), clock.elapsed());
+-        setText(fps < 0 ? QStringLiteral("-- FPS") : QStringLiteral("%1 FPS").arg(fps));
++        const auto draws = readPaints();
++        if (draws >= 0) {
++            const int output = painted.sample(draws, clock.elapsed());
++            const int changes = distinct.sample(readDistinct(), clock.elapsed());
++            setFixedWidth(288);
++            setText(QStringLiteral("RAW %1   SRC %2   FG OUT %3")
++                .arg(fps < 0 ? QStringLiteral("--") : QString::number(fps))
++                .arg(changes < 0 ? QStringLiteral("--") : QString::number(changes))
++                .arg(output < 0 ? QStringLiteral("--") : QString::number(output)));
++        } else {
++            setFixedWidth(84);
++            setText(fps < 0 ? QStringLiteral("-- FPS") : QStringLiteral("%1 FPS").arg(fps));
++        }
+         move(contentRect().topLeft() + QPoint(8, 8));
+         raise();
+     }
+     std::function<qint64()> readSequence;
+     std::function<QRect()> contentRect;
+-    StreamFps counter;
++    std::function<qint64()> readDistinct, readPaints;
++    StreamFps counter, distinct, painted;
+     QElapsedTimer clock;
+     QTimer timer, reload;
+     QFileSystemWatcher files;
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/bridge.cpp b/android/android-ui/apps/fishtank/linux/fsr/bridge.cpp
+new file mode 100644
+index 0000000..e4d1ee4
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/bridge.cpp
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: MIT
++// Keep the system compiler's libstdc++ objects on the provider side of this ABI.
++// The emulator's Qt runtime uses the Android toolchain's libc++.
++#include "fsr_display_plane_provider.h"
++#include <new>
++
++struct Stream {
++    FsrDisplayPlaneProvider provider;
++    std::vector<uint8_t> result;
++};
++
++extern "C" {
++Stream* modavd_fg_open() noexcept {
++    try {
++        auto stream = std::make_unique<Stream>();
++        if (!stream->provider.initialize(L"")) {
++            std::fprintf(stderr, "FSR init: %s\n", stream->provider.error().c_str());
++            return nullptr;
++        }
++        return stream.release();
++    } catch (...) {
++        return nullptr;
++    }
++}
++void modavd_fg_close(Stream* s) noexcept { delete s; }
++const uint8_t* modavd_fg_run(Stream* s, const uint8_t* a, const uint8_t* b, int w, int h, size_t sa,
++                             size_t sb, bool cut, float ms, const char** error,
++                             const char** version) noexcept {
++    if (!s || !error || !version) return nullptr;
++    const bool ok = s->provider.generate(a, b, w, h, sa, sb, cut, ms, s->result);
++    *error = s->provider.error().c_str();
++    *version = s->provider.version().c_str();
++    if (!ok || s->result.size() != size_t(w) * h * 4) return nullptr;
++    return s->result.data();
++}
++}
++
++extern "C" void* modavd_sr_open() noexcept;
++extern "C" void modavd_sr_close(void*) noexcept;
++extern "C" const uint8_t* modavd_sr_run(void*, const uint8_t*, unsigned, unsigned, unsigned, unsigned,
++                                        bool) noexcept;
++
++// Exercise actual dispatch and readback, independently for each feature.
++extern "C" int modavd_fsr_probe() noexcept {
++    constexpr int n = 256;
++    uint8_t a[n * n * 4], b[n * n * 4];
++    for (int y = 0; y < n; y++)
++        for (int x = 0; x < n; x++) {
++            const int i = 4 * (x + y * n);
++            for (int c = 0; c < 3; c++) {
++                a[i + c] = uint8_t((x + 3 * y + c * 32) % 256);
++                b[i + c] = uint8_t((x + 3 * y + c * 32 + 4) % 256);
++            }
++            a[i + 3] = b[i + 3] = 255;
++        }
++    int flags = 0;
++    if (auto* stream = modavd_fg_open()) {
++        const char *err = "", *version = "";
++        const auto* out = modavd_fg_run(stream, a, b, n, n, n * 4, n * 4, true, 16.67f, &err, &version);
++        if (out && *version && !*err) flags |= 1;
++        modavd_fg_close(stream);
++    }
++    if (auto* sr = modavd_sr_open()) {
++        const auto* out = modavd_sr_run(sr, a, n, n, n * 2, n * 2, false);
++        if (out && out[3] == 255 && out[256] > 8) flags |= 2;
++        modavd_sr_close(sr);
++    }
++    return flags;
++}
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/build.py b/android/android-ui/apps/fishtank/linux/fsr/build.py
+new file mode 100644
+index 0000000..49927ce
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/build.py
+@@ -0,0 +1,94 @@
++# SPDX-License-Identifier: MIT
++"""Build the standalone Linux Vulkan provider from FidelityFX SDK v2.4.0."""
++import argparse
++from concurrent.futures import ThreadPoolExecutor
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++
++
++def run(*args):
++    subprocess.run(args, check=True)
++
++
++def change(path, old, new):
++    text = path.read_text()
++    if old not in text:
++        raise ValueError(f"{path}: expected {old!r} in FidelityFX SDK v2.4.0")
++    path.write_text(text.replace(old, new))
++
++
++def prepare_sdk(root):
++    sdk = Path("sdk")
++    for part in ["api", "backend/vk", "framegeneration/include", "framegeneration/internal",
++                 "framegeneration/fsr3", "upscalers/fsr3/include/gpu"]:
++        shutil.copytree(root / part, sdk / part)
++
++    # Link the single in-tree 3.1.6 provider. The external driver/DLL registry
++    # references an unavailable ffxProviderExternal class in the source release.
++    header = sdk / "api/internal/ffx_provider.h"
++    base, marker, _ = header.read_text().partition("ffxProvider* GetProvider(")
++    if not marker:
++        raise ValueError("Unexpected provider header")
++    header.write_text(base)
++    # Larger private structures on Linux (32-bit wchar_t). Keep SDK static_asserts.
++    change(sdk / "api/internal/ffx_internal_types.h", "FFX_SDK_DEFAULT_CONTEXT_SIZE (1024 * 128)",
++           "FFX_SDK_DEFAULT_CONTEXT_SIZE (1024 * 256)")
++    fg = sdk / "framegeneration/fsr3"
++    change(fg / "internal/ffx_provider_fsr3framegeneration.cpp", "0000ui64", "0000ull")
++
++    # Vulkan atomics require explicit R32ui. Luminance levels use R8_UINT.
++    for effect in ["frameinterpolation", "opticalflow"]:
++        header = fg / f"include/gpu/{effect}/ffx_{effect}_callbacks_hlsl.h"
++        header.write_text("".join(
++            line if "rw_optical_flow_input" in line else
++            line.replace("RWTexture2D<FfxUInt32>", '[[vk::image_format("r32ui")]] RWTexture2D<FfxUInt32>')
++            for line in header.read_text().splitlines(keepends=True)))
++    # Write all four components of the RGBA8 display plane. The inpainting
++    # weight still occupies its own texture, independent of the opaque alpha.
++    header = fg / "include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h"
++    change(header, "FfxFloat32x3> rw_output", "FfxFloat32x4> rw_output")
++    change(header, "rw_output[iPxPos], rw_inpainting_mask", "rw_output[iPxPos].rgb, rw_inpainting_mask")
++    change(header, "rw_output[iPxPos] = val.rgb;", "rw_output[iPxPos] = FfxFloat32x4(val.rgb, 1.0);")
++
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("sdk", type=Path, help="FidelityFX-SDK v2.4.0 Kits/FidelityFX directory")
++parser.add_argument("out", type=Path, help="new build directory outside the repository")
++args = parser.parse_args()
++code = Path(__file__).resolve().parent
++
++sdk = args.sdk.resolve(strict=True)
++out = args.out.resolve()
++out.mkdir(parents=True)
++os.chdir(out)
++prepare_sdk(sdk)
++run(sys.executable, code / "shaders.py")
++compiler = os.environ.get("CXX", "g++")
++common = [compiler, "-std=c++20", "-O3", "-pthread", "-fPIC", "-I", code]
++def compile_one(source):
++    obj = source.stem + ".o"
++    flags = ["-include", code / "compat.h", "-I", code, "-I.", "-Isdk", "-DFFX_BACKEND_VK=1",
++             "-Wno-deprecated-declarations"]
++    # No swapchain integration in the offscreen Vulkan backend.
++    if source.stem != "ffx_vk":
++        flags.append("-DFFX_FRAMEGENERATION=1")
++    run(*common, *flags, "-c", source, "-o", obj)
++    return obj
++
++
++sources = [
++    "api/internal/ffx_assert.cpp", "api/internal/ffx_message.cpp", "api/internal/ffx_object_management.cpp",
++    "backend/vk/ffx_vk.cpp", "backend/vk/ffx_backends_vk.cpp",
++    "framegeneration/fsr3/internal/ffx_frameinterpolation.cpp",
++    "framegeneration/fsr3/internal/ffx_opticalflow.cpp",
++    "framegeneration/fsr3/internal/ffx_provider_fsr3framegeneration.cpp",
++]
++with ThreadPoolExecutor(4) as pool:
++    core = list(pool.map(compile_one, [Path("sdk") / s for s in sources] +
++                         [Path("shaders.cpp"), code / "provider.cpp"]))
++    spatial = compile_one(code / "spatial.cpp")
++run(*common, "-shared", code / "bridge.cpp", *core, spatial, "-lvulkan", "-lz", "-Wl,-z,defs",
++    "-Wl,--version-script=" + str(code / "exports.map"), "-o", "libmodavd-fsr.so")
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/compat.h b/android/android-ui/apps/fishtank/linux/fsr/compat.h
+new file mode 100644
+index 0000000..f182794
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/compat.h
+@@ -0,0 +1,33 @@
++#pragma once
++#define __declspec(x)
++#include <algorithm>
++#include <cassert>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cwchar>
++#include <mutex>
++#include <locale>
++#include <string>
++#include <vector>
++using std::abs;
++#ifndef _countof
++#define _countof(a) (sizeof(a) / sizeof(*(a)))
++#endif
++
++#define UNREFERENCED_PARAMETER(x) ((void)(x))
++#define FFX_UNUSED(x) ((void)(x))
++inline void wcscpy_s(wchar_t* dest, size_t n, const wchar_t* src) {
++    if (std::wcslen(src) >= n) std::abort();
++    std::wcscpy(dest, src);
++}
++template<size_t N>
++void wcscpy_s(wchar_t (&dest)[N], const wchar_t* src) {
++    wcscpy_s(dest, N, src);
++}
++inline void strcpy_s(char* dest, size_t n, const char* src) {
++    if (std::strlen(src) >= n) std::abort();
++    std::strcpy(dest, src);
++}
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/exports.map b/android/android-ui/apps/fishtank/linux/fsr/exports.map
+new file mode 100644
+index 0000000..31015e1
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/exports.map
+@@ -0,0 +1 @@
++{ global: modavd_fg_open; modavd_fg_close; modavd_fg_run; modavd_sr_open; modavd_sr_close; modavd_sr_run; modavd_fsr_probe; local: *; };
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/fsr_display_plane_provider.h b/android/android-ui/apps/fishtank/linux/fsr/fsr_display_plane_provider.h
+new file mode 100644
+index 0000000..2ff23dc
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/fsr_display_plane_provider.h
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: MIT
++// Copyright 2026 wess09
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++// Host-only experimental FSR 3.1.6 on an owned flat display plane.
++// Single caller thread. No Android/game process access or swapchain patching.
++class FsrDisplayPlaneProvider {
++public:
++    FsrDisplayPlaneProvider();
++    ~FsrDisplayPlaneProvider();
++    FsrDisplayPlaneProvider(const FsrDisplayPlaneProvider&)=delete;
++    FsrDisplayPlaneProvider& operator=(const FsrDisplayPlaneProvider&)=delete;
++    bool initialize(const std::wstring& sdkDirectory);
++    // discontinuity resets SDK history and primes previous; a clear cut between
++    // the pair itself is separately rejected.
++    bool generate(const uint8_t* previousRGBA,const uint8_t* currentRGBA,
++                  int width,int height,size_t stridePrev,size_t strideCurrent,
++                  bool discontinuity,float frameTimeMs,std::vector<uint8_t>& outputRGBA);
++    const std::string& error() const;
++    const std::string& version() const;
++private:
++    struct Impl;
++    std::unique_ptr<Impl> p;
++};
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/manifest.py b/android/android-ui/apps/fishtank/linux/fsr/manifest.py
+new file mode 100644
+index 0000000..f11c7fb
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/manifest.py
+@@ -0,0 +1,27 @@
++# SPDX-License-Identifier: MIT
++"""Record final (post-strip) artifacts in a staged Linux Fishtank directory."""
++import argparse
++import hashlib
++import json
++from pathlib import Path
++
++
++def digest(path):
++    if path.is_symlink() or not path.is_file():
++        raise ValueError(f"expected a regular file at {path}")
++    with path.open("rb") as source:
++        return hashlib.file_digest(source, "sha256").hexdigest()
++
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("directory", type=Path)
++root = parser.parse_args().directory
++manifest = {
++    "schema": 1,
++    "feature": "host-frame-generation",
++    "backend": "fsr3.1.6-vulkan",
++    "sha256": digest(root / "fishtank"),
++    "fsr_vulkan_sha256": digest(root / "lib64" / "libmodavd-fsr.so"),
++}
++with (root / "host-frame-generation.json").open("x", encoding="utf-8") as output:
++    print(json.dumps(manifest, indent=2), file=output)
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/miniz.h b/android/android-ui/apps/fishtank/linux/fsr/miniz.h
+new file mode 100644
+index 0000000..d43c20b
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/miniz.h
+@@ -0,0 +1,7 @@
++#pragma once
++#include <zlib.h>
++
++using mz_uint8 = unsigned char;
++using mz_ulong = unsigned long;
++#define mz_uncompress uncompress
++#define MZ_OK Z_OK
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/provider.cpp b/android/android-ui/apps/fishtank/linux/fsr/provider.cpp
+new file mode 100644
+index 0000000..8be280f
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/provider.cpp
+@@ -0,0 +1,192 @@
++// SPDX-License-Identifier: MIT
++#include "fsr_display_plane_provider.h"
++#include "vulkan.h"
++#include "framegeneration/fsr3/include/ffx_provider_fsr3framegeneration.h"
++#include "framegeneration/include/ffx_framegeneration.h"
++
++struct FsrDisplayPlaneProvider::Impl {
++    using UINT = uint32_t;
++    Vulkan vk;
++    ffxProvider_Fsr3FrameGeneration& provider = ffxProvider_Fsr3FrameGeneration::GetInstance();
++    ffxContext context{};
++    Allocator alloc{};
++    ffxCreateBackendVKDesc backend{};
++    ffxCreateContextDescFrameGenerationVersion apiVersion{};
++    ffxCreateContextDescFrameGeneration create{};
++    uint64_t frameID = 0;
++    bool failed = false;
++    std::string failure, actualVersion;
++    std::vector<uint8_t> lastAnchor, previous, current;
++
++    ~Impl() {
++        if (context) provider.DestroyContext(&context, alloc);
++    }
++    bool init(const std::wstring&) {
++        if (std::strcmp(provider.GetVersionName(), "3.1.6"))
++            throw std::runtime_error("Requires AMD FSR 3.1.6");
++        vk.init();
++        return true;
++    }
++    void resize(UINT w, UINT h) {
++        if (context && vk.extent.width == w && vk.extent.height == h) return;
++        if (context) {
++            check(provider.DestroyContext(&context, alloc), "destroy FG context");
++            context = nullptr;
++        }
++        frameID = 0;
++        lastAnchor.clear();
++        vk.resize(w, h);
++        backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
++        backend.deviceContext = {vk.device, vk.gpu, vkGetDeviceProcAddr};
++        apiVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
++        apiVersion.header.pNext = &backend.header;
++        apiVersion.version = FFX_FRAMEGENERATION_VERSION;
++        create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
++        create.header.pNext = &apiVersion.header;
++        create.displaySize = create.maxRenderSize = {w, h};
++        create.backBufferFormat = ffxApiGetSurfaceFormatVK(vk.color.info.format);
++        check(provider.CreateContext(&context, &create.header, alloc), "create FG context");
++        if (GetAssociatedProvider(context) != &provider)
++            throw std::runtime_error("Unexpected FSR provider");
++        actualVersion = provider.GetVersionName();
++    }
++
++    void dispatch(const std::vector<uint8_t>& source, bool reset, float frameTimeMs,
++                  std::vector<uint8_t>* result) {
++        const UINT w = vk.extent.width, h = vk.extent.height;
++        vk.upload(source);
++        ffxConfigureDescFrameGeneration config{};
++        config.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
++        config.frameGenerationEnabled = true;
++        config.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
++        config.generationRect = {0, 0, int(w), int(h)};
++        config.frameID = frameID;
++        check(provider.Configure(&context, &config.header), "configure FG");
++        ffxDispatchDescFrameGenerationPrepareV2 prep{};
++        prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
++        prep.frameID = frameID;
++        prep.flags = config.flags;
++        prep.commandList = vk.cmd;
++        prep.renderSize = {w, h};
++        prep.motionVectorScale = {1, 1};
++        prep.frameTimeDelta = frameTimeMs;
++        prep.reset = reset;
++        prep.cameraNear = .1f;
++        prep.cameraFar = 100.f;
++        prep.cameraFovAngleVertical = 1.0472f;
++        prep.viewSpaceToMetersFactor = 1.f;
++        prep.cameraUp[1] = 1.f;
++        prep.cameraRight[0] = 1.f;
++        prep.cameraForward[2] = 1.f;
++        prep.depth = vk.depth.resource();
++        prep.motionVectors = vk.motion.resource();
++        check(provider.Dispatch(&context, &prep.header), "prepare FG");
++        ffxDispatchDescFrameGeneration fg{};
++        fg.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
++        fg.commandList = vk.cmd;
++        fg.presentColor = vk.color.resource();
++        fg.outputs[0] = vk.output.resource(true);
++        fg.numGeneratedFrames = 1;
++        fg.reset = reset;
++        fg.backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
++        fg.minMaxLuminance[0] = 0;
++        fg.minMaxLuminance[1] = 1000;
++        fg.generationRect = config.generationRect;
++        fg.frameID = frameID;
++        check(provider.Dispatch(&context, &fg.header), "dispatch FG");
++        vk.download(result);
++        ++frameID;
++    }
++
++    static void snapshot(std::vector<uint8_t>& target, const uint8_t* ptr, size_t stride, UINT w,
++                         UINT h) {
++        target.resize(size_t(w) * h * 4);
++        for (UINT y = 0; y < h; ++y)
++            std::memcpy(target.data() + size_t(y) * w * 4, ptr + size_t(y) * stride, size_t(w) * 4);
++    }
++    static bool sameRgb(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
++        if (a.size() != b.size()) return false;
++        for (size_t i = 0; i < a.size(); i += 4)
++            if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) return false;
++        return true;
++    }
++    static bool clearCut(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, int w, int h) {
++        // Conservative cheap rejection for near-global large color discontinuity.
++        // Official SDK scene-change logic also runs. This is not a complete detector.
++        unsigned large = 0, n = 0;
++        uint64_t sum = 0;
++        for (int y = 0; y < h; y += std::max(1, h / 18))
++            for (int x = 0; x < w; x += std::max(1, w / 32)) {
++                size_t i = (size_t(y) * w + x) * 4;
++                unsigned d = 0;
++                for (unsigned c = 0; c < 3; c++) d += unsigned(std::abs(int(a[i + c]) - int(b[i + c])));
++                sum += d;
++                large += d > 3 * 64;
++                ++n;
++            }
++        return n && uint64_t(large) * 100 > uint64_t(n) * 85 && sum > uint64_t(n) * 3 * 96;
++    }
++    bool make(const uint8_t* a, const uint8_t* b, int w, int h, size_t sa, size_t sb, bool cut,
++              float frameTimeMs, std::vector<uint8_t>& result) {
++        if (failed || !vk.device) return false;
++        if (!std::isfinite(frameTimeMs) || frameTimeMs < 5.f || frameTimeMs > 100.f) return false;
++        if (!a || !b || w < 64 || h < 64 || w > 4096 || h > 4096 || sa < size_t(w) * 4 ||
++            sb < size_t(w) * 4 || sa > SIZE_MAX / size_t(h) || sb > SIZE_MAX / size_t(h))
++            return false;
++        resize(UINT(w), UINT(h));
++        // Use the exact last uploaded pixels as the previous input. Compare
++        // row contents (never padding) even when Qt reports a cache hit.
++        const size_t rowBytes = size_t(w) * 4;
++        bool continuous = !cut && lastAnchor.size() == rowBytes * h;
++        if (continuous && sa == rowBytes)
++            continuous = !std::memcmp(a, lastAnchor.data(), lastAnchor.size());
++        else
++            for (int y = 0; continuous && y < h; ++y)
++                continuous = !std::memcmp(a + y * sa, lastAnchor.data() + y * rowBytes, rowBytes);
++        if (!continuous) snapshot(previous, a, sa, w, h);
++        const auto& reference = continuous ? lastAnchor : previous;
++        snapshot(current, b, sb, w, h);
++        if (clearCut(reference, current, w, h) || sameRgb(reference, current)) {
++            if (lastAnchor != current || cut) dispatch(current, true, frameTimeMs, nullptr);
++            lastAnchor.swap(current);
++            return false;
++        }
++        if (!continuous) dispatch(reference, true, frameTimeMs, nullptr);
++        dispatch(current, false, frameTimeMs, &result);
++        const bool novel = !sameRgb(result, reference) && !sameRgb(result, current);
++        // Retain the current upload without a second full-frame copy.
++        lastAnchor.swap(current);
++        if (!novel) {
++            result.clear();
++            return false;
++        }
++        return true;
++    }
++};
++FsrDisplayPlaneProvider::FsrDisplayPlaneProvider() : p(std::make_unique<Impl>()) {}
++FsrDisplayPlaneProvider::~FsrDisplayPlaneProvider() = default;
++bool FsrDisplayPlaneProvider::initialize(const std::wstring& d) {
++    if (p->vk.device || p->failed) return false;
++    try {
++        return p->init(d);
++    } catch (const std::exception& e) {
++        p->failure = e.what();
++        p->failed = true;
++        return false;
++    }
++}
++bool FsrDisplayPlaneProvider::generate(const uint8_t* a, const uint8_t* b, int w, int h, size_t sa,
++                                       size_t sb, bool cut, float frameTimeMs,
++                                       std::vector<uint8_t>& output) {
++    output.clear();
++    try {
++        return p->make(a, b, w, h, sa, sb, cut, frameTimeMs, output);
++    } catch (const std::exception& e) {
++        p->failure = e.what();
++        p->failed = true;
++        output.clear();
++        return false;
++    }
++}
++const std::string& FsrDisplayPlaneProvider::error() const { return p->failure; }
++const std::string& FsrDisplayPlaneProvider::version() const { return p->actualVersion; }
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/shaders.py b/android/android-ui/apps/fishtank/linux/fsr/shaders.py
+new file mode 100644
+index 0000000..8006865
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/shaders.py
+@@ -0,0 +1,115 @@
++# SPDX-License-Identifier: MIT
++"""Generate FfxShaderBlob tables for the PR's fixed SDR, FP32 shader variant."""
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++import re
++import struct
++import subprocess
++
++internal = Path("sdk/framegeneration/fsr3/internal")
++passes = {
++    "frameinterpolation": {
++        "RECONSTRUCT_AND_DILATE": "reconstruct_and_dilate_pass",
++        "SETUP": "setup_pass",
++        "RECONSTRUCT_PREV_DEPTH": "reconstruct_previous_depth_pass",
++        "GAME_MOTION_VECTOR_FIELD": "game_motion_vector_field_pass",
++        "OPTICAL_FLOW_VECTOR_FIELD": "optical_flow_vector_field_pass",
++        "DISOCCLUSION_MASK": "disocclusion_mask_pass",
++        "INTERPOLATION": "pass",
++        "INPAINTING_PYRAMID": "compute_inpainting_pyramid_pass",
++        "INPAINTING": "inpainting_pass",
++        "GAME_VECTOR_FIELD_INPAINTING_PYRAMID": "compute_game_vector_field_inpainting_pyramid_pass",
++        "DEBUG_VIEW": "debug_view_pass",
++    },
++    "opticalflow": {
++        "PREPARE_LUMA": "prepare_luma_pass",
++        "GENERATE_OPTICAL_FLOW_INPUT_PYRAMID": "compute_luminance_pyramid_pass",
++        "GENERATE_SCD_HISTOGRAM": "generate_scd_histogram_pass",
++        "COMPUTE_SCD_DIVERGENCE": "compute_scd_divergence_pass",
++        "COMPUTE_OPTICAL_FLOW_ADVANCED_V5": "compute_optical_flow_advanced_pass_v5",
++        "FILTER_OPTICAL_FLOW_V5": "filter_optical_flow_pass_v5",
++        "SCALE_OPTICAL_FLOW_ADVANCED_V5": "scale_optical_flow_advanced_pass_v5",
++    },
++}
++
++
++def shader(task):
++    effect, key, source = task
++    stem = f"ffx_{effect}_{source}"
++    spv = Path(stem + ".spv")
++    subprocess.run([
++        "dxc", "-spirv", "-T", "cs_6_6", "-E", "CS", "-fspv-target-env=vulkan1.2",
++        "-fspv-use-unknown-image-format", "-DFFX_GPU=1", "-DFFX_HLSL=1", "-DFFX_HALF=0",
++        "-DFFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS=1",
++        "-DFFX_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS=0",
++        "-DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=0",
++        "-I", internal.parent / "include/gpu", "-I", "sdk/api/internal/gpu",
++        "-fvk-t-shift", "0", "0", "-fvk-u-shift", "128", "0",
++        "-fvk-b-shift", "256", "0", "-fvk-s-shift", "320", "0",
++        "-Fo", spv, internal / "shaders" / (stem + ".hlsl"),
++    ], check=True)
++    subprocess.run(["spirv-val", "--target-env", "vulkan1.2", spv], check=True)
++    asm = subprocess.check_output(["spirv-dis", "--raw-id", spv], text=True)
++    names = dict(re.findall(r'OpName %(\d+) "(\w+)"', asm))
++    storage = dict(re.findall(r'%(\d+) = OpVariable %\d+ (\w+)', asm))
++    # FfxShaderBlob field order. All 18 kernels use scalar bindings in set 0.
++    groups = [[] for _ in range(7)]
++    for ident, slot in re.findall(r'OpDecorate %(\d+) Binding (\d+)', asm):
++        slot = int(slot)
++        if slot >= 320:
++            group = 5
++        elif slot >= 256:
++            group = 0
++        else:
++            group = (3 if storage[ident] == "StorageBuffer" else 1) + (slot >= 128)
++        groups[group].append((slot, names[ident]))
++    code = [f"case FFX_{effect.upper()}_PASS_{key}: {{"]
++    words = ",".join(hex(x) for x, in struct.iter_unpack("<I", spv.read_bytes()))
++    code.append(f"static const uint32_t words[] = {{{words}}};")
++    fields = ['reinterpret_cast<const uint8_t*>(words)', 'sizeof(words)', '"CS"']
++    fields.extend(str(len(group)) for group in groups)
++    for i, group in enumerate(groups):
++        if not group:
++            fields.extend(["nullptr"] * 4)
++            continue
++        slots, resources = zip(*sorted(group))
++        for kind, values, typ in [
++            ("names", [f'"{s}"' for s in resources], "const char*"),
++            ("slots", slots, "const uint32_t"),
++            ("counts", [1] * len(group), "const uint32_t"),
++            ("spaces", [0] * len(group), "const uint32_t"),
++        ]:
++            code.append(f"static {typ} {kind}{i}[] = {{" + ",".join(map(str, values)) + "};")
++            fields.append(f"{kind}{i}")
++    code.append("*out = {" + ",".join(fields) + "}; return FFX_OK; }")
++    return "\n".join(code)
++
++
++with open("shaders.cpp", "w") as out, ThreadPoolExecutor(4) as pool:
++    for effect, name, enum, mask in [
++        ("frameinterpolation", "frameInterpolation", "FrameInterpolation", "(options & 7) != 1"),
++        ("opticalflow", "opticalflow", "Opticalflow", "false"),
++    ]:
++        print(f'#include "framegeneration/fsr3/internal/ffx_{effect}_shaderblobs.h"', file=out)
++        print(f"FfxErrorCode {name}GetPermutationBlobByIndex(Ffx{enum}Pass id, "
++              "uint32_t options, FfxShaderBlob* out) {", file=out)
++        print(f"if ({mask}) return FFX_ERROR_INVALID_ARGUMENT;", file=out)
++        print("switch (id) {", file=out)
++        for block in pool.map(shader, [(effect, k, v) for k, v in passes[effect].items()]):
++            print(block, file=out)
++        print("default: return FFX_ERROR_INVALID_ENUM; }}", file=out)
++
++# Separate FSR1 passes, using the same EASU and RCAS parameters as Windows.
++with open("spatial.inc", "w") as out:
++    for entry in ["Easu", "Rcas"]:
++        spv = Path(entry + ".spv")
++        subprocess.run([
++            "dxc", "-spirv", "-T", "cs_6_0", "-E", entry, "-O3",
++            "-fspv-target-env=vulkan1.2", "-fvk-u-shift", "1", "0", "-fvk-s-shift", "2", "0",
++            "-I", "sdk/api/internal/gpu", "-I", "sdk/upscalers/fsr3/include/gpu/fsr1",
++            "-Fo", spv, Path(__file__).with_name("spatial.hlsl"),
++        ], check=True)
++        subprocess.run(["spirv-val", "--target-env", "vulkan1.2", spv], check=True)
++        data = spv.read_bytes()
++        print("static constexpr uint32_t k" + entry + "[] = {", file=out)
++        print(",".join(hex(word[0]) for word in struct.iter_unpack("<I", data)), "};", file=out)
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/spatial.cpp b/android/android-ui/apps/fishtank/linux/fsr/spatial.cpp
+new file mode 100644
+index 0000000..df18acb
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/spatial.cpp
+@@ -0,0 +1,192 @@
++// SPDX-License-Identifier: MIT
++#include "vulkan.h"
++#include "spatial.inc"
++#include <memory>
++
++namespace {
++// One worker, one queue. Two stable input sizes (original and midpoint)
++// share the EASU and RCAS surfaces, descriptor sets and readback buffer.
++struct Spatial {
++    Vulkan vk;
++    VkSampler sampler{};
++    VkDescriptorSetLayout layout{};
++    VkDescriptorPool pool{};
++    VkPipelineLayout pipelineLayout{};
++    VkPipeline pipes[2]{};
++    VkDescriptorSet sets[2]{};
++    VkImageView inputs[2]{}, intermediate{}, output{};
++    bool failed = false;
++
++    void clearViews() {
++        for (auto p : {&inputs[0], &inputs[1], &intermediate, &output}) {
++            vkDestroyImageView(vk.device, *p, nullptr);
++            *p = {};
++        }
++    }
++    ~Spatial() {
++        if (!vk.device) return;
++        vkDeviceWaitIdle(vk.device);
++        clearViews();
++        for (auto pipe : pipes) vkDestroyPipeline(vk.device, pipe, nullptr);
++        vkDestroyPipelineLayout(vk.device, pipelineLayout, nullptr);
++        vkDestroyDescriptorPool(vk.device, pool, nullptr);
++        vkDestroyDescriptorSetLayout(vk.device, layout, nullptr);
++        vkDestroySampler(vk.device, sampler, nullptr);
++    }
++    void init() {
++        vk.init(false);
++        VkSamplerCreateInfo sc{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++        sc.addressModeU = sc.addressModeV = sc.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++        check(vkCreateSampler(vk.device, &sc, nullptr, &sampler), "FSR1 sampler");
++        VkDescriptorSetLayoutBinding bindings[3]{};
++        VkDescriptorPoolSize sizes[3]{};
++        const VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++                                          VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER};
++        for (unsigned i = 0; i < 3; ++i) {
++            bindings[i] = {i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, i == 2 ? &sampler : nullptr};
++            sizes[i] = {types[i], 2};
++        }
++        VkDescriptorSetLayoutCreateInfo lc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++        lc.bindingCount = 3;
++        lc.pBindings = bindings;
++        check(vkCreateDescriptorSetLayout(vk.device, &lc, nullptr, &layout), "FSR1 set layout");
++        VkDescriptorPoolCreateInfo pc{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++        pc.maxSets = 2;
++        pc.poolSizeCount = 3;
++        pc.pPoolSizes = sizes;
++        check(vkCreateDescriptorPool(vk.device, &pc, nullptr, &pool), "FSR1 pool");
++        VkDescriptorSetLayout layouts[] = {layout, layout};
++        VkDescriptorSetAllocateInfo ac{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++        ac.descriptorPool = pool;
++        ac.descriptorSetCount = 2;
++        ac.pSetLayouts = layouts;
++        check(vkAllocateDescriptorSets(vk.device, &ac, sets), "FSR1 sets");
++        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
++        pl.setLayoutCount = 1;
++        pl.pSetLayouts = &layout;
++        pl.pushConstantRangeCount = 1;
++        pl.pPushConstantRanges = &range;
++        check(vkCreatePipelineLayout(vk.device, &pl, nullptr, &pipelineLayout), "FSR1 layout");
++        for (unsigned i = 0; i < 2; ++i) {
++            VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++            sm.pCode = i ? kRcas : kEasu;
++            sm.codeSize = i ? sizeof(kRcas) : sizeof(kEasu);
++            VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
++            info.layout = pipelineLayout;
++            info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++            info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++            info.stage.pName = i ? "Rcas" : "Easu";
++            check(vkCreateShaderModule(vk.device, &sm, nullptr, &info.stage.module), "FSR1 shader");
++            auto status =
++                vkCreateComputePipelines(vk.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipes[i]);
++            vkDestroyShaderModule(vk.device, info.stage.module, nullptr);
++            check(status, "FSR1 pipeline");
++        }
++    }
++    void makeView(Plane& plane, VkImageView& view, VkImageUsageFlags usage) {
++        vk.create(plane, VK_FORMAT_R8G8B8A8_UNORM, usage);
++        VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++        v.image = plane.image;
++        v.viewType = VK_IMAGE_VIEW_TYPE_2D;
++        v.format = plane.info.format;
++        v.subresourceRange = vk.range;
++        check(vkCreateImageView(vk.device, &v, nullptr, &view), "FSR1 image view");
++    }
++    void bind(unsigned pass, VkImageView src, VkImageView dst) {
++        VkDescriptorImageInfo info[] = {{nullptr, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
++                                        {nullptr, dst, VK_IMAGE_LAYOUT_GENERAL}};
++        VkWriteDescriptorSet writes[2]{};
++        for (unsigned i = 0; i < 2; ++i) {
++            auto& w = writes[i];
++            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++            w.dstSet = sets[pass];
++            w.dstBinding = i;
++            w.descriptorCount = 1;
++            w.descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++            w.pImageInfo = info + i;
++        }
++        vkUpdateDescriptorSets(vk.device, 2, writes, 0, nullptr);
++    }
++    const uint8_t* run(const uint8_t* pixels, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh,
++                       bool mid) {
++        if (failed || !pixels || !w || !h || ow < w || oh < h || ow > 4096 || oh > 4096 ||
++            uint64_t(ow) * oh > 4096 * 2160)
++            return nullptr;
++        if (vk.extent.width != ow || vk.extent.height != oh) {
++            clearViews();
++            vk.clear();
++            vk.extent = {ow, oh, 1};
++            vk.createStaging(ow, oh);
++            makeView(vk.depth, intermediate, VK_IMAGE_USAGE_STORAGE_BIT);
++            makeView(vk.output, output, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
++            bind(1, intermediate, output);
++        }
++        Plane& src = mid ? vk.motion : vk.color;
++        if (!inputs[mid] || src.info.extent.width != w || src.info.extent.height != h) {
++            vkDestroyImageView(vk.device, inputs[mid], nullptr);
++            inputs[mid] = {};
++            vkDestroyImage(vk.device, src.image, nullptr);
++            vkFreeMemory(vk.device, src.memory, nullptr);
++            src = {};
++            vk.extent = {w, h, 1};
++            makeView(src, inputs[mid], VK_IMAGE_USAGE_TRANSFER_DST_BIT);
++            vk.extent = {ow, oh, 1};
++        }
++        bind(0, inputs[mid], intermediate);
++        std::memcpy(vk.mapped, pixels, size_t(w) * h * 4);
++        vk.begin();
++        vk.transition(src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        VkBufferImageCopy region{};
++        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++        region.imageExtent = src.info.extent;
++        vkCmdCopyBufferToImage(vk.cmd, vk.staging, src.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
++                               &region);
++        vk.transition(src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++        uint32_t dims[] = {w, h, ow, oh};
++        vkCmdPushConstants(vk.cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dims), dims);
++        for (unsigned i = 0; i < 2; ++i) {
++            Plane& dest = i ? vk.output : vk.depth;
++            vk.transition(dest, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
++            vkCmdBindPipeline(vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[i]);
++            vkCmdBindDescriptorSets(vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1,
++                                    sets + i, 0, nullptr);
++            vkCmdDispatch(vk.cmd, (ow + 7) / 8, (oh + 7) / 8, 1);
++            vk.transition(
++                dest, VK_IMAGE_LAYOUT_GENERAL,
++                i ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++        }
++        region.imageExtent = vk.extent;
++        vkCmdCopyImageToBuffer(vk.cmd, vk.output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.staging,
++                               1, &region);
++        vk.finish();
++        return static_cast<const uint8_t*>(vk.mapped);
++    }
++};
++}  // namespace
++extern "C" {
++void* modavd_sr_open() noexcept {
++    try {
++        auto p = std::make_unique<Spatial>();
++        p->init();
++        return p.release();
++    } catch (const std::exception& e) {
++        std::fprintf(stderr, "FSR1: %s\n", e.what());
++        return nullptr;
++    }
++}
++void modavd_sr_close(void* p) noexcept { delete static_cast<Spatial*>(p); }
++const uint8_t* modavd_sr_run(void* p, const uint8_t* pixels, unsigned w, unsigned h, unsigned ow,
++                             unsigned oh, bool mid) noexcept {
++    auto* s = static_cast<Spatial*>(p);
++    if (!s) return nullptr;
++    try {
++        return s->run(pixels, w, h, ow, oh, mid);
++    } catch (const std::exception& e) {
++        s->failed = true;
++        std::fprintf(stderr, "FSR1: %s\n", e.what());
++        return nullptr;
++    }
++}
++}
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/spatial.hlsl b/android/android-ui/apps/fishtank/linux/fsr/spatial.hlsl
+new file mode 100644
+index 0000000..8014631
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/spatial.hlsl
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: Apache-2.0
++// Host spatial-only FSR1 wrapper around AMD FidelityFX SDK 2.4.0's MIT
++// ffx_fsr1.h. The SDK's EASU and RCAS algorithms are not reimplemented here.
++#define FFX_GPU 1
++#define FFX_HLSL 1
++#define FFX_HALF 0
++#define FFX_FSR_EASU_FLOAT
++#define FSR_RCAS_F
++#include "ffx_core.h"
++Texture2D<float4> Source : register(t0);
++[[vk::image_format("rgba8")]] RWTexture2D<float4> Destination : register(u0);
++SamplerState ClampSampler : register(s0);
++struct Sizes { uint2 sourceExtent; uint2 outputExtent; };
++[[vk::push_constant]] ConstantBuffer<Sizes> shape;
++#define outputExtent shape.outputExtent
++#define sourceExtent shape.sourceExtent
++float4 FsrEasuRF(float2 p){return Source.GatherRed(ClampSampler,p);}
++float4 FsrEasuGF(float2 p){return Source.GatherGreen(ClampSampler,p);}
++float4 FsrEasuBF(float2 p){return Source.GatherBlue(ClampSampler,p);}
++float4 FsrRcasLoadF(int2 p) {
++    return Source.Load(int3(clamp(p,int2(0,0),int2(outputExtent)-1),0));
++}
++void FsrRcasInputF(inout float r,inout float g,inout float b){}
++#include "ffx_fsr1.h"
++[numthreads(8,8,1)]
++void Easu(uint3 id : SV_DispatchThreadID){
++    if(any(id.xy>=outputExtent))return;
++    uint4 c0=0,c1=0,c2=0,c3=0;
++    ffxFsrPopulateEasuConstants(c0,c1,c2,c3,
++        float(sourceExtent.x),float(sourceExtent.y),float(sourceExtent.x),float(sourceExtent.y),
++        float(outputExtent.x),float(outputExtent.y));
++    float3 rgb;
++    ffxFsrEasuFloat(rgb,id.xy,c0,c1,c2,c3);
++    Destination[id.xy]=float4(saturate(rgb),1.0f);
++}
++[numthreads(8,8,1)]
++void Rcas(uint3 id : SV_DispatchThreadID){
++    if(any(id.xy>=outputExtent))return;
++    // FSR1 RCAS sharpness is specified in stops. One stop yields 0.5 of the
++    // maximum sharpening; this is a fixed conservative spatial filter, not a FPS policy.
++    uint4 con=uint4(asuint(exp2(-1.0f)),0,0,0);
++    float r,g,b;
++    FsrRcasF(r,g,b,id.xy,con);
++    Destination[id.xy]=float4(saturate(float3(r,g,b)),1.0f);
++}
+diff --git a/android/android-ui/apps/fishtank/linux/fsr/vulkan.h b/android/android-ui/apps/fishtank/linux/fsr/vulkan.h
+new file mode 100644
+index 0000000..dbbda6c
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fsr/vulkan.h
+@@ -0,0 +1,270 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "api/include/vk/ffx_api_vk.h"
++#include <cstdio>
++#include <stdexcept>
++#include <vector>
++
++inline void check(int64_t status, const char* operation) {
++    if (status)
++        throw std::runtime_error(std::string(operation) + " failed (" + std::to_string(status) + ")");
++}
++
++struct Plane {
++    VkImage image{};
++    VkDeviceMemory memory{};
++    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++
++    FfxApiResource resource(bool output = false) const {
++        return ffxApiGetResourceVK(
++            image, ffxApiGetImageResourceDescriptionVK(image, info, 0),
++            output ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_COMPUTE_READ);
++    }
++};
++
++// One command buffer per worker. Device transfers complete before mapped memory is reused.
++struct Vulkan {
++    VkInstance instance{};
++    VkPhysicalDevice gpu{};
++    VkDevice device{};
++    VkQueue queue{};
++    VkCommandPool pool{};
++    VkCommandBuffer cmd{};
++    VkBuffer staging{};
++    VkDeviceMemory memory{};
++    void* mapped{};
++    Plane color, depth, motion, output;
++    VkExtent3D extent{};
++    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++
++    void init(bool frameGeneration = true) {
++        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++        app.apiVersion = VK_API_VERSION_1_3;
++        VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++        instanceInfo.pApplicationInfo = &app;
++        check(vkCreateInstance(&instanceInfo, nullptr, &instance), "create Vulkan instance");
++        uint32_t count = 0;
++        check(vkEnumeratePhysicalDevices(instance, &count, nullptr), "count GPUs");
++        std::vector<VkPhysicalDevice> devices(count);
++        check(vkEnumeratePhysicalDevices(instance, &count, devices.data()), "enumerate GPUs");
++        uint32_t family = 0;
++        for (auto candidate : devices) {
++            VkPhysicalDeviceProperties props;
++            vkGetPhysicalDeviceProperties(candidate, &props);
++            if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || props.apiVersion < app.apiVersion)
++                continue;
++            if (frameGeneration) {
++                VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR d{
++                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
++                VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
++                f.pNext = &d;
++                vkGetPhysicalDeviceFeatures2(candidate, &f);
++                if (!d.computeDerivativeGroupLinear || !f.features.shaderStorageImageReadWithoutFormat ||
++                    !f.features.shaderStorageImageWriteWithoutFormat ||
++                    !f.features.shaderStorageImageExtendedFormats)
++                    continue;
++            }
++            vkGetPhysicalDeviceQueueFamilyProperties(candidate, &count, nullptr);
++            std::vector<VkQueueFamilyProperties> families(count);
++            vkGetPhysicalDeviceQueueFamilyProperties(candidate, &count, families.data());
++            for (family = 0; family < count; ++family) {
++                const auto flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
++                if ((families[family].queueFlags & flags) == flags) {
++                    gpu = candidate;
++                    std::fprintf(stderr, "Vulkan GPU: %s (vendor %04x)\n", props.deviceName,
++                                 props.vendorID);
++                    break;
++                }
++            }
++            if (gpu) break;
++        }
++        if (!gpu) throw std::runtime_error("No Vulkan 1.3 hardware queue");
++
++        const float priority = 1;
++        VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++        queueInfo.queueFamilyIndex = family;
++        queueInfo.queueCount = 1;
++        queueInfo.pQueuePriorities = &priority;
++        VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
++        derivatives.computeDerivativeGroupLinear = true;
++        VkPhysicalDeviceVulkan13Features features13{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++        features13.synchronization2 = true;
++        features13.pNext = frameGeneration ? &derivatives : nullptr;
++        VkPhysicalDeviceFeatures features{};
++        features.shaderStorageImageReadWithoutFormat = frameGeneration;
++        features.shaderStorageImageWriteWithoutFormat = frameGeneration;
++        features.shaderStorageImageExtendedFormats = frameGeneration;
++        features.robustBufferAccess = true;
++        VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++        info.pNext = &features13;
++        info.pEnabledFeatures = &features;
++        info.queueCreateInfoCount = 1;
++        info.pQueueCreateInfos = &queueInfo;
++        const char* extension = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
++        info.enabledExtensionCount = frameGeneration ? 1 : 0;
++        info.ppEnabledExtensionNames = &extension;
++        check(vkCreateDevice(gpu, &info, nullptr, &device), "create Vulkan device");
++        vkGetDeviceQueue(device, family, 0, &queue);
++        VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++        poolInfo.queueFamilyIndex = family;
++        check(vkCreateCommandPool(device, &poolInfo, nullptr, &pool), "create command pool");
++        VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++        ci.commandPool = pool;
++        ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++        ci.commandBufferCount = 1;
++        check(vkAllocateCommandBuffers(device, &ci, &cmd), "allocate command buffer");
++    }
++
++    void clear() {
++        if (mapped) vkUnmapMemory(device, memory);
++        mapped = nullptr;
++        vkDestroyBuffer(device, staging, nullptr);
++        vkFreeMemory(device, memory, nullptr);
++        staging = {};
++        memory = {};
++        for (auto plane : {&color, &depth, &motion, &output}) {
++            vkDestroyImage(device, plane->image, nullptr);
++            vkFreeMemory(device, plane->memory, nullptr);
++            *plane = {};
++        }
++    }
++    ~Vulkan() {
++        if (device) {
++            vkDeviceWaitIdle(device);
++            clear();
++            vkDestroyCommandPool(device, pool, nullptr);
++            vkDestroyDevice(device, nullptr);
++        }
++        if (instance) vkDestroyInstance(instance, nullptr);
++    }
++
++    void allocate(VkMemoryRequirements req, VkMemoryPropertyFlags flags, VkDeviceMemory& mem) {
++        VkPhysicalDeviceMemoryProperties properties;
++        vkGetPhysicalDeviceMemoryProperties(gpu, &properties);
++        for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
++            if ((req.memoryTypeBits & (1u << i)) &&
++                (properties.memoryTypes[i].propertyFlags & flags) == flags) {
++                VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++                alloc.memoryTypeIndex = i;
++                alloc.allocationSize = req.size;
++                check(vkAllocateMemory(device, &alloc, nullptr, &mem), "allocate memory");
++                return;
++            }
++        }
++        throw std::runtime_error("No suitable Vulkan memory type");
++    }
++
++    void create(Plane& plane, VkFormat format, VkImageUsageFlags usage) {
++        auto& info = plane.info;
++        info.imageType = VK_IMAGE_TYPE_2D;
++        info.format = format;
++        info.extent = extent;
++        info.mipLevels = info.arrayLayers = 1;
++        info.samples = VK_SAMPLE_COUNT_1_BIT;
++        info.usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT;
++        check(vkCreateImage(device, &info, nullptr, &plane.image), "create plane");
++        VkMemoryRequirements req;
++        vkGetImageMemoryRequirements(device, plane.image, &req);
++        allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, plane.memory);
++        check(vkBindImageMemory(device, plane.image, plane.memory, 0), "bind plane");
++    }
++
++    void begin() {
++        check(vkResetCommandPool(device, pool, 0), "reset command pool");
++        VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++        info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++        check(vkBeginCommandBuffer(cmd, &info), "begin commands");
++    }
++    void finish() {
++        check(vkEndCommandBuffer(cmd), "end commands");
++        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++        info.commandBufferCount = 1;
++        info.pCommandBuffers = &cmd;
++        check(vkQueueSubmit(queue, 1, &info, VK_NULL_HANDLE), "submit");
++        check(vkQueueWaitIdle(queue), "wait");
++    }
++    void transition(const Plane& plane, VkImageLayout from, VkImageLayout to) {
++        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++        barrier.srcAccessMask = from == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_WRITE_BIT;
++        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++        barrier.oldLayout = from;
++        barrier.newLayout = to;
++        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        barrier.image = plane.image;
++        barrier.subresourceRange = range;
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                             0, 0, nullptr, 0, nullptr, 1, &barrier);
++    }
++
++    void createStaging(uint32_t w, uint32_t h) {
++        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++        info.size = size_t(w) * h * 4;
++        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        check(vkCreateBuffer(device, &info, nullptr, &staging), "create staging buffer");
++        VkMemoryRequirements req;
++        vkGetBufferMemoryRequirements(device, staging, &req);
++        // CPU reads a full frame back. Uncached write-combined memory can consume
++        // the entire midpoint deadline on a discrete GPU.
++        allocate(req,
++                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
++                 memory);
++        check(vkBindBufferMemory(device, staging, memory, 0), "bind staging buffer");
++        check(vkMapMemory(device, memory, 0, info.size, 0, &mapped), "map staging buffer");
++    }
++
++    void resize(uint32_t w, uint32_t h) {
++        clear();
++        extent = {w, h, 1};
++        create(color, VK_FORMAT_R8G8B8A8_UNORM,
++               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
++        create(depth, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
++        create(motion, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
++        create(output, VK_FORMAT_R8G8B8A8_UNORM,
++               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
++        createStaging(w, h);
++        begin();
++        for (auto plane : {&depth, &motion}) {
++            VkClearColorValue value{};
++            value.float32[0] = plane == &depth ? .5f : 0.f;
++            transition(*plane, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++            vkCmdClearColorImage(cmd, plane->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1,
++                                 &range);
++            transition(*plane, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++        }
++        transition(output, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
++        finish();
++    }
++
++    void upload(const std::vector<uint8_t>& source) {
++        std::memcpy(mapped, source.data(), source.size());
++        begin();
++        transition(color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        VkBufferImageCopy region{};
++        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++        region.imageExtent = extent;
++        vkCmdCopyBufferToImage(cmd, staging, color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
++                               &region);
++        transition(color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++    }
++    void download(std::vector<uint8_t>* result) {
++        if (result) {
++            transition(output, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++            VkBufferImageCopy region{};
++            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++            region.imageExtent = extent;
++            vkCmdCopyImageToBuffer(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1,
++                                   &region);
++            transition(output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
++        }
++        finish();
++        if (result) {
++            const auto* bytes = static_cast<const uint8_t*>(mapped);
++            result->assign(bytes, bytes + size_t(extent.width) * extent.height * 4);
++        }
++    }
++};
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 5ae8ebf..f7ce7e8 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -12,6 +12,12 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++#ifdef MODAVD_LINUX_VULKAN_FSR
++#include <QFileInfo>
++#include <QLibrary>
++#include <cstdio>
++#include <cstring>
++#endif
+ #include <thread>
+ #include "aemu/base/Debug.h"
+ #include "aemu/base/ProcessControl.h"
+@@ -547,6 +553,18 @@ static void syncDisplayModeWithBackend(EmulatorQtWindow* window) {
+ }
+ 
+ int main(int argc, char* argv[]) {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    if (argc == 2 && !std::strcmp(argv[1], "--host-fg-capabilities-json")) {
++        const QString path = QFileInfo(QStringLiteral("/proc/self/exe")).canonicalPath();
++        if (path.isEmpty()) return 1;
++        QLibrary lib(path + QStringLiteral("/lib64/libmodavd-fsr.so"));
++        auto probe = reinterpret_cast<int (*)()>(lib.resolve("modavd_fsr_probe"));
++        const int bits = probe ? probe() : 0;
++        std::printf(R"({"schema":1,"fsr":{"available":%s,"max_multiplier":2},"fsr1":%s})" "\n",
++                    bits & 1 ? "true" : "false", bits & 2 ? "true" : "false");
++        return 0;
++    }
++#endif
+     base_configure_logs(kLogDefaultOptions);
+     injectFishtankConsoleAgents();
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 6aad365..ff6cacd 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -122,6 +122,12 @@ android_qt_lib(
+        webrtc-yuv
+        zlib)
+ 
++if(LINUX_X86_64 AND MODAVD_LINUX_FSR)
++  target_sources(aemu-ui-qt PRIVATE
++                 src/android/skin/qt/host-frame-generation.cpp
++                 src/android/skin/qt/host-frame-interpolator.cpp)
++endif()
++
+ if(DARWIN_X86_64 OR DARWIN_AARCH64)
+   target_sources(aemu-ui-qt
+                  PRIVATE src/android/skin/qt/mac-native-event-filter.mm)
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 7ead3ac..2d7b2bf 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -11,6 +11,9 @@
+  */
+ 
+ #include "android/skin/qt/emulator-qt-window.h"
++#include <QWindow>
++#include <QScreen>
++#include <cmath>
+ 
+ #include "aemu/base/Optional.h"
+ #include "aemu/base/async/ThreadLooper.h"
+@@ -1316,6 +1319,9 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+     if (mStreamer) {
+         mStreamer.reset();
+     }
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    mHostFrameGen.reset();
++#endif
+     if (mHostIme) {
+         mHostIme->unsubscribe();
+         mHostIme.reset();
+@@ -2241,8 +2247,23 @@ void EmulatorQtWindow::paintEvent(QPaintEvent*) {
+         painter.translate(bg.width() * 0.5, bg.height() * 0.5);
+         painter.rotate(-90 * turns);
+         const auto dpr = devicePixelRatioF();
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        // Keep the source scaler and its full-size allocation hot. Only the
++        // midpoint uses this separate, already opaque, lower-resolution image.
++        if (mHostFrameGen && !mGeneratedGuestFrame.isNull()) {
++            const QRectF dst(-imageSize.width()*0.5, -imageSize.height()*0.5,
++                             imageSize.width(), imageSize.height());
++            painter.setRenderHint(QPainter::SmoothPixmapTransform);
++            painter.drawImage(dst, mGeneratedGuestFrame);
++            mHostFrameGen->notePaint(mGeneratedGuestFrame, false);
++            return;
++        }
++#endif
+         const auto& image = mGuestScreen.scaledTo(imageSize * dpr, dpr);
+         painter.drawImage(QPointF(-imageSize.width() * 0.5, -imageSize.height() * 0.5), image);
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) mHostFrameGen->notePaint(image, false);
++#endif
+         return;
+     }
+ #endif
+@@ -2279,6 +2300,9 @@ void EmulatorQtWindow::paintEvent(QPaintEvent*) {
+         const QSize pixelSize(qRound(r.width() * dpr), qRound(r.height() * dpr));
+         const QImage& guestScreen = mGuestScreen.scaledTo(pixelSize, dpr);
+         painter.drawImage(r.topLeft(), guestScreen);
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) mHostFrameGen->notePaint(guestScreen, false);
++#endif
+         if (mScreenMaskChanged) {
+             updateScreenMask();
+         }
+@@ -2297,25 +2321,73 @@ void EmulatorQtWindow::raise() {
+ }
+ 
+ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    mGeneratedGuestFrame = {};
++    if (mHostFrameGen) mHostFrameGen->resetStream();
++#endif
+     mSharedMemoryRenderer.reset(renderer);
+     if (mSharedMemoryRenderer) {
+-        // Connect the signal from the renderer to our slot.
+-        // Qt will handle the cross-thread invocation automatically.
+-        connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+-                this, &EmulatorQtWindow::slot_updateGuestScreen);
++        // Copy borrowed pixels before returning to the producer.
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    mHostFrameGen.get(),
++                    &android::skin::HostFrameGeneration::enqueueBorrowedFrame,
++                    Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++        } else
++#endif
++        {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    this, &EmulatorQtWindow::slot_updateGuestScreen);
++        }
+     }
+ }
+ 
+ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                                           StreamTransport transport_type) {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    if (android::skin::HostFrameGeneration::requested()) {
++        // Stop and join the old screenshot producer before replacing its receiver.
++        if (mStreamer) mStreamer.reset();
++        mHostFrameGen.reset();
++        mGeneratedGuestFrame = {};
++        mHostFrameGen = std::make_unique<android::skin::HostFrameGeneration>(
++            [this](const QImage& image, bool generated) {
++                if (generated && property("modavdLean").toBool() && !mGuestScreen.isNull()) {
++                    mGeneratedGuestFrame = image;
++                } else {
++                    mGeneratedGuestFrame = {};
++                    mGuestScreen.setFrame(image);
++                }
++                if (isVisible() && !window()->isMinimized() &&
++                    qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_SYNC_PAINT") != 0)
++                    repaint(); // QA only: avoid QWidget::update coalescing.
++                else
++                    update();
++            },
++            [this] { return isVisible() && !window()->isMinimized(); },
++            [this]() -> qint64 {
++                const auto* handle=window()->windowHandle();
++                const auto* screen=handle?handle->screen():nullptr;
++                const double hz=screen?screen->refreshRate():0.0;
++                return std::isfinite(hz)&&hz>1.0?qint64(1e9/hz):0;
++            });
++    }
++#endif
+     using android::emulation::control::Image;
+     using android::emulation::control::ImageFormat;
+ 
+-#ifdef __linux__
+-    mPrimaryFrameSequence.store(-1, std::memory_order_relaxed);
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    if (mHostFrameGen) {
++        connect(this, &EmulatorQtWindow::frameReady, mHostFrameGen.get(),
++                &android::skin::HostFrameGeneration::enqueueOwnedFrame,
++                Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++    } else
+ #endif
+-    connect(this, &EmulatorQtWindow::frameReady, this,
+-            &EmulatorQtWindow::slot_updateGuestScreen);
++    {
++        connect(this, &EmulatorQtWindow::frameReady, this,
++                &EmulatorQtWindow::slot_updateGuestScreen);
++    }
+ 
+     if (transport_type == StreamTransport::MMAP) {
+         const auto* hw = getConsoleAgents()->settings->hw();
+@@ -2339,10 +2411,22 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+             return;
+         }
+ 
+-        connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+-                this, &EmulatorQtWindow::slot_updateGuestScreen);
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    mHostFrameGen.get(), &android::skin::HostFrameGeneration::enqueueBorrowedFrame,
++                    Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++        } else
++#endif
++        {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    this, &EmulatorQtWindow::slot_updateGuestScreen);
++        }
+     }
+ 
++#ifdef __linux__
++    mPrimaryFrameSequence.store(-1, std::memory_order_relaxed);
++#endif
+     mStreamer = std::make_unique<SharedStreamEmulator>(
+             shm_handle,
+             [this, transport_type](const Image* image) {
+@@ -2350,6 +2434,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                     return;
+                 }
+                 mActiveDisplayId = image->format().display();
++#ifdef MODAVD_LINUX_VULKAN_FSR
++                if (mHostFrameGen) mHostFrameGen->notifyDisplay(uint32_t(image->format().display()));
++#endif
+ #ifdef __linux__
+                 const auto& fmt = image->format();
+                 const bool primary = fmt.display() == 0 && fmt.width() && fmt.height();
+@@ -2734,6 +2821,11 @@ void EmulatorQtWindow::slot_clearInstance() {
+     if (mStreamer) {
+         mStreamer.reset();
+     }
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    // The producer is joined, so pending GUI drains and GPU work cannot outlive
++    // this receiver or the Qt platform teardown.
++    mHostFrameGen.reset();
++#endif
+ #ifndef __APPLE__
+     if (mToolWindow) {
+         delete mToolWindow;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 355fa3c..38e8a80 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -28,6 +28,9 @@
+ #include "android/skin/qt/emulator-container.h"
+ #include "android/skin/qt/emulator-overlay.h"
+ #include "android/skin/qt/guest-screen-image.h"
++#ifdef MODAVD_LINUX_VULKAN_FSR
++#include "android/skin/qt/host-frame-generation.h"
++#endif
+ #include "android/skin/qt/modavd-keymap.h"
+ #include "android/skin/qt/error-dialog.h"
+ // #include "android/skin/qt/extended-pages/car-cluster-connector/car-cluster-connector.h"
+@@ -547,6 +550,18 @@ public:
+ #ifdef __linux__
+     // Preview's streamScreenshot sequence advances for renderer frames, not
+     // for sensor-only messages or for Qt expose/paint events.
++    int64_t distinctFrameSequence() const {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) return mHostFrameGen->distinctCount();
++#endif
++        return -1;
++    }
++    int64_t paintedFrameSequence() const {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) return mHostFrameGen->paintedCount();
++#endif
++        return -1;
++    }
+     int64_t primaryFrameSequence() const {
+         return mPrimaryFrameSequence.load(std::memory_order_relaxed);
+     }
+@@ -664,6 +679,10 @@ private:
+     SkinSurface* mBackingSurface;
+ 
+     GuestScreenImage mGuestScreen;
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    std::unique_ptr<android::skin::HostFrameGeneration> mHostFrameGen;
++    QImage mGeneratedGuestFrame;
++#endif
+ #ifdef __linux__
+     QRect mMappingFrame;
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+new file mode 100644
+index 0000000..2515a34
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+@@ -0,0 +1,503 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#include "android/skin/qt/host-frame-generation.h"
++#include "android/skin/qt/host-frame-interpolator.h"
++
++#include <QDebug>
++#include <QMetaObject>
++#include <QtGlobal>
++#include <algorithm>
++#include <utility>
++#include "host-frame-size.h"
++#include "host-spatial.h"
++
++namespace android::skin {
++namespace {
++constexpr qint64 ms = 1000000;
++int delayMs(qint64 ns) { return static_cast<int>(std::max<qint64>(1, (ns + ms - 1) / ms)); }
++int spatialTarget() {
++    const auto value = qgetenv("MODAVD_HOST_SUPER_RESOLUTION");
++    if (value == "1080p") return 1080;
++    if (value == "1440p") return 1440;
++    if (value == "2160p") return 2160;
++    return 0;
++}
++bool interpolationRequested() {
++    const auto factor = qgetenv("MODAVD_HOST_FRAME_GENERATION_MULTIPLIER");
++    return qgetenv("MODAVD_HOST_FRAME_GENERATION") == "1" &&
++           qgetenv("MODAVD_HOST_FRAME_GENERATION_FSR") == "1" && (factor.isEmpty() || factor == "2");
++}
++}  // namespace
++bool HostFrameGeneration::requested() { return interpolationRequested() || spatialTarget() != 0; }
++
++HostFrameGeneration::HostFrameGeneration(Present present, Visible visible,
++                                         DisplayInterval displayInterval)
++    : mPresent(std::move(present)),
++      mVisible(std::move(visible)),
++      mDisplayInterval(std::move(displayInterval)) {
++    mClock.start();
++    mTraceFrames = qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_TRACE_FRAMES") == 1;
++    mDeadline.setSingleShot(true);
++    mMiddleTimer.setSingleShot(true);
++    mRealTimer.setSingleShot(true);
++    mDeadline.setTimerType(Qt::PreciseTimer);
++    mMiddleTimer.setTimerType(Qt::PreciseTimer);
++    mRealTimer.setTimerType(Qt::PreciseTimer);
++    connect(&mDeadline, &QTimer::timeout, this, [this] {
++        ++mDeadlineTimeout;
++        flush();
++    });
++    connect(&mMiddleTimer, &QTimer::timeout, this, [this] { publishMiddle(); });
++    connect(&mRealTimer, &QTimer::timeout, this, [this] { flush(); });
++    if (const auto target = spatialTarget()) {
++        mSpatial = std::make_unique<HostSpatial>(target, [this](const QImage& image, bool generated) {
++            if (mGuiEpoch == mInputEpoch.load()) this->present(image, generated);
++        });
++        if (!interpolationRequested()) return;
++    }
++    mWorker = std::thread([this] { workerLoop(); });
++}
++HostFrameGeneration::~HostFrameGeneration() {
++    // Caller has stopped and joined the screenshot producer before destruction.
++    mInput.close();
++    mSpatial.reset();
++    mDeadline.stop();
++    mMiddleTimer.stop();
++    mRealTimer.stop();
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mStopping = true;
++        mJob.reset();
++    }
++    mCv.notify_one();
++    if (mWorker.joinable()) mWorker.join();
++}
++void HostFrameGeneration::notifyDisplay(uint32_t display) {
++    // A same-sized different Android display is not continuous source motion.
++    if (mDisplayId.exchange(display) != display) mInputEpoch.fetch_add(1);
++}
++void HostFrameGeneration::resetStream() {
++    mDisplayId.store(std::numeric_limits<uint32_t>::max());
++    mGuiEpoch = mInputEpoch.fetch_add(1) + 1;
++    discardHistory();
++}
++void HostFrameGeneration::enqueueOwnedFrame(const QImage& frame) {
++    // Already-owned immutable decoder output; retain its shared storage.
++    const auto stamp = mClock.nsecsElapsed();
++    const auto epoch = mInputEpoch.load();
++    enqueue(frame, stamp, epoch, mTraceFrames ? sample(frame) : FrameSample{});
++}
++void HostFrameGeneration::enqueueBorrowedFrame(const QImage& frame) {
++    // Snapshot the producer MMAP only once, and stamp before copying.
++    const auto stamp = mClock.nsecsElapsed();
++    const auto epoch = mInputEpoch.load();
++    const auto raw = mTraceFrames ? sample(frame) : FrameSample{};
++    enqueue(frame.copy(), stamp, epoch, raw);
++}
++void HostFrameGeneration::enqueue(QImage frame, qint64 stamp, uint64_t epoch, FrameSample raw) {
++    if (epoch != mInputEpoch.load()) return;
++    if (mInput.offer(StampedFrame{std::move(frame), stamp, epoch, raw})) {
++        if (!QMetaObject::invokeMethod(this, [this] { drain(); }, Qt::QueuedConnection)) {
++            mInput.cancel();
++        }
++    }
++}
++void HostFrameGeneration::drain() {
++    if (auto latest = mInput.take()) {
++        if (latest->epoch != mInputEpoch.load()) return;
++        if (latest->epoch != mGuiEpoch) {
++            discardHistory();
++            mGuiEpoch = latest->epoch;
++        }
++        if (mTraceFrames) observeSample(mRawSourceTrace, latest->raw);
++        submit(latest->image, latest->arrivalNs);
++    }
++}
++void HostFrameGeneration::workerLoop() {
++    HostFrameInterpolator backend;  // Context and GPU resources live here.
++    if (!backend.initialize()) {
++        qWarning() << "Host frame generation backend unavailable; originals only:"
++                   << backend.lastError();
++        return;
++    }
++    QMetaObject::invokeMethod(this, [this] { mReady = true; }, Qt::QueuedConnection);
++    // Keep a single working size per source. Rebuilding the Vulkan context
++    // in response to fluctuating GPU load can also stall the guest renderer.
++    for (;;) {
++        Job job;
++        {
++            std::unique_lock<std::mutex> lock(mMutex);
++            mCv.wait(lock, [this] { return mStopping || bool(mJob); });
++            if (mStopping) break;
++            job = std::move(*mJob);
++            mJob.reset();
++        }
++        QElapsedTimer work;
++        work.start();
++        QImage generated =
++            backend.interpolate(job.previous, job.current, 0.5f, float(job.periodNs) / float(ms));
++        const qint64 workNs = work.nsecsElapsed();
++        QMetaObject::invokeMethod(
++            this,
++            [this, seq = job.serial, image = std::move(generated), workNs]() mutable {
++                result(seq, std::move(image), workNs);
++            },
++            Qt::QueuedConnection);
++    }
++}
++void HostFrameGeneration::publish(const QImage& frame, bool generated) {
++    if (frame.isNull()) return;
++    if (mSpatial)
++        mSpatial->submit(frame, generated, generated ? mPrevious.size() : frame.size());
++    else
++        present(frame, generated);
++}
++void HostFrameGeneration::present(const QImage& frame, bool generated) {
++    ++mPublished;
++    mPublishedGenerated = generated;
++    const qint64 start = mClock.nsecsElapsed();
++    mPresent(frame, generated);
++    const qint64 cost = mClock.nsecsElapsed() - start;
++    mPaintCostNs = (3 * mPaintCostNs + cost) / 4;
++}
++void HostFrameGeneration::discardHistory() {
++    mDeadline.stop();
++    mMiddleTimer.stop();
++    mRealTimer.stop();
++    if (mSpatial) mSpatial->reset();
++    mMiddle = QImage();
++    mPending = QImage();
++    mPrevious = QImage();
++    mLastArrival = -1;
++    mPeriod = 0;
++    mWasVisible = false;
++    ++mSerial;
++    std::lock_guard<std::mutex> lock(mMutex);
++    mJob.reset();
++}
++qint64 HostFrameGeneration::latestMiddle() const {
++    return std::max<qint64>(1, mPeriod - mMinDwell - mPaintCostNs);
++}
++void HostFrameGeneration::flush() {
++    if (mGuiEpoch != mInputEpoch.load()) {
++        discardHistory();
++        return;
++    }
++    mDeadline.stop();
++    mMiddleTimer.stop();
++    mRealTimer.stop();
++    mMiddle = QImage();
++    ++mSerial;  // Invalidate pending/in-flight computation on timeout or new input.
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mJob.reset();  // Never execute an obsolete queued pair after fallback.
++    }
++    if (!mPending.isNull()) {
++        QImage real = std::move(mPending);
++        publish(real, false);
++    }
++}
++void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
++    if (frame.isNull()) {
++        flush();
++        mPrevious = QImage();
++        mLastArrival = -1;
++        mPeriod = 0;
++        if (mSpatial) mSpatial->reset();
++        mPresent(frame, false);
++        return;
++    }
++    const qint64 now = mClock.nsecsElapsed();
++    ++mSourceCount;
++    if (mTraceFrames) observe(mSourceTrace, frame);
++    if (mReportStart < 0) mReportStart = now;
++    const bool visible = mVisible();
++    // A transport repeat is not a new animation sample. Do not cancel an
++    // in-flight midpoint, shift the source clock or republish identical pixels.
++    // Keep the normal flush path for visibility and stream changes.
++    const bool duplicate = mPrevious == frame;
++    if (visible && mWasVisible && duplicate) {
++        ++mDuplicate;
++        report();
++        return;
++    }
++    if (!duplicate) ++mDistinct;
++    if (!mPending.isNull() && !mRealTimer.isActive()) ++mOvertaken;
++    flush();
++    QImage owned = frame;
++    const qint64 period = sourceArrivalNs - mLastArrival;
++    const qint64 age = std::max<qint64>(0, now - sourceArrivalNs);
++    if (mLastArrival >= 0 && period >= 0) {
++        ++mPeriodSamples;
++        mPeriodSum += period;
++        mPeriodMin = std::min(mPeriodMin, period);
++        mPeriodMax = std::max(mPeriodMax, period);
++    }
++    ++mAgeSamples;
++    mAgeSum += age;
++    mAgeMin = std::min(mAgeMin, age);
++    mAgeMax = std::max(mAgeMax, age);
++    const qint64 displayInterval = mDisplayInterval ? mDisplayInterval() : 0;
++    // Do not extrapolate a transient stall into another long delay. At
++    // ordinary game rates present the first changed frame immediately.
++    const auto priorCadence = mCadenceNs;
++    const bool resumed = displayInterval > 0 && displayInterval <= 10 * ms && priorCadence > 0 &&
++                         priorCadence <= 23 * ms &&
++                         period > std::max<qint64>(30 * ms, priorCadence * 17 / 10);
++    // Only count changed images. At high source rates, alternating between
++    // buffering a midpoint and immediately drawing the next original causes
++    // short/long paint pairs. Keep a direct path until there is headroom.
++    if (mLastArrival < 0 || period <= 0 || period > 100 * ms || !visible || !mWasVisible ||
++        mPrevious.size() != owned.size() || displayInterval <= 0) {
++        mCadenceNs = 0;
++        mSlowSamples = 0;
++        mDirect = false;
++    } else {
++        // A single stall should not turn interpolation back on.
++        const auto sample = std::min(period, 4 * displayInterval);
++        mCadenceNs = mCadenceNs ? (7 * mCadenceNs + sample) / 8 : sample;
++        if (mCadenceNs * 100 < displayInterval * 185) mDirect = true;
++        if (mDirect && mCadenceNs * 100 >= displayInterval * 194) {
++            if (++mSlowSamples >= 8) mDirect = false;
++        } else {
++            mSlowSamples = 0;
++        }
++    }
++    // A 60 Hz game on a 144 Hz display does not have a constant number of
++    // refreshes per source frame. Use the filtered rate for scheduling only.
++    const bool paced = displayInterval > 0 && displayInterval <= 10 * ms &&
++                       mCadenceNs >= displayInterval * 19 / 10 && mCadenceNs <= 23 * ms &&
++                       period <= 30 * ms && !mDirect;
++    // Report one primary admission reason per source input. Preserve arrival
++    // timings independently of admission so QA can identify a stalled source.
++    bool valid = false;
++    if (!mReady)
++        ++mNoReady;
++    else if (!visible || !mWasVisible)
++        ++mHidden;
++    else if (mLastArrival < 0 || mPrevious.isNull())
++        ++mNoPrior;
++    else if (period < 5 * ms || period > 100 * ms || resumed)
++        ++mBadPeriod;
++    else if (age >= (paced ? std::min(period, mCadenceNs) : period) / 2)
++        ++mOldSource;
++    else if (mPrevious.size() != owned.size())
++        ++mChangedSize;
++    else if (duplicate)
++        ++mDuplicate;
++    else if (mDirect || (!paced && displayInterval > 0 && displayInterval >= period * 8 / 10))
++        ++mDisplayLimited;
++    else
++        valid = true;
++    mLastArrival = sourceArrivalNs;
++    mWasVisible = visible;
++    if (!valid) {
++        mPeriod = 0;
++        mPrevious = std::move(owned);
++        publish(mPrevious, false);
++        report();
++        return;
++    }
++    mPending = owned;
++    if (paced) {
++        // Keep the original slightly ahead of the next predicted arrival.
++        // Bound phase corrections instead of resetting the presentation
++        // clock on each early/late pair. Never queue a second original.
++        const qint64 step = std::max(mCadenceNs, 2 * displayInterval);
++        const qint64 lead = std::min(step / 7, step - 2 * displayInterval);
++        const qint64 duration = step - lead;
++        const qint64 drift = mPeriod > 0 ? mArrival + mPeriod + step - sourceArrivalNs - duration : 0;
++        const qint64 correction = std::clamp<qint64>(drift / 2, -ms, 2 * ms);
++        mPeriod = std::max(2 * displayInterval, duration + correction);
++    } else {
++        mPeriod = (mPeriod > 0 && period * 3 >= mPeriod * 2 && period * 2 <= mPeriod * 3)
++                      ? (3 * mPeriod + period) / 4
++                      : period;
++    }
++    // Approximate at least one display refresh of midpoint dwell, bounded by
++    // half a source interval, with a small timer tolerance. This is a paint
++    // scheduling budget, not monitor scanout verification.
++    mMinDwell = std::max<qint64>(
++        ms, std::min(mPeriod / 2, displayInterval > 0 ? displayInterval * 85 / 100 : mPeriod / 3));
++    mArrival = sourceArrivalNs;
++    ++mSubmitted;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        // Exactly one pending pair plus at most one executing pair.
++        mJob = Job{mSerial, std::move(mPrevious), owned, period};
++    }
++    mPrevious = std::move(owned);
++    mCv.notify_one();
++    // Do not let a late computation stall the actual guest frame.
++    const qint64 remaining = latestMiddle() - (mClock.nsecsElapsed() - mArrival);
++    if (remaining <= 0) {
++        ++mDeadlineTimeout;
++        flush();
++        return;
++    }
++    mDeadline.start(delayMs(remaining));
++    report();
++}
++void HostFrameGeneration::result(uint64_t serial, QImage generated, qint64 workNs) {
++    ++mResults;
++    mWorkNs += workNs;
++    mMaxWorkNs = std::max(mMaxWorkNs, workNs);
++    if (mGuiEpoch != mInputEpoch.load()) {
++        ++mStale;
++        discardHistory();
++        return;
++    }
++    if (serial != mSerial || mPending.isNull()) {
++        ++mStale;
++        return;
++    }
++    const qint64 elapsed = mClock.nsecsElapsed() - mArrival;
++    if (!mVisible() || generated.isNull() || generated.size() != interpolationSize(mPending.size()) ||
++        generated == mPrevious) {
++        ++mInvalid;
++        flush();
++        return;
++    }
++    if (elapsed >= latestMiddle()) {
++        ++mLate;
++        flush();
++        return;
++    }
++    mDeadline.stop();
++    mMiddle = std::move(generated);
++    // One source-frame buffer. Near the midpoint after B arrived, show A-B,
++    // then B at the next source boundary; never publish B followed by A-B.
++    const qint64 desired = std::min(mPeriod / 2, std::max<qint64>(0, latestMiddle() - ms));
++    // QTimer takes integral milliseconds. Rounding up near the deadline
++    // wastes a ready midpoint, particularly on 120/144 Hz screens.
++    if (desired - elapsed >= ms)
++        mMiddleTimer.start(int((desired - elapsed) / ms));
++    else
++        publishMiddle();
++}
++void HostFrameGeneration::publishMiddle() {
++    if (mGuiEpoch != mInputEpoch.load()) {
++        discardHistory();
++        return;
++    }
++    if (mMiddle.isNull() || mPending.isNull() || !mVisible()) {
++        flush();
++        return;
++    }
++    const qint64 elapsed = mClock.nsecsElapsed() - mArrival;
++    if (elapsed >= latestMiddle()) {
++        ++mLate;
++        flush();
++        return;
++    }
++    QImage image = std::move(mMiddle);
++    publish(image, true);
++    const qint64 remaining = mPeriod - (mClock.nsecsElapsed() - mArrival);
++    if (remaining <= 0)
++        flush();
++    else
++        mRealTimer.start(delayMs(remaining));
++}
++void HostFrameGeneration::notePaint(const QImage& drawn, bool covered) {
++    // Only count unique images that actually reached this paint handler.
++    // This is not physical monitor scanout, which requires an external trace.
++    if (mPainted != mPublished) {
++        mPainted = mPublished;
++        ++mDrawn;
++        if (mTraceFrames) {
++            observe(mPaintTrace, drawn);
++            mCoveredPaints += covered;
++        }
++        if (mPublishedGenerated)
++            ++mGeneratedPaints;
++        else
++            ++mRealPaints;
++    }
++}
++HostFrameGeneration::FrameSample HostFrameGeneration::sample(const QImage& image) {
++    if (image.isNull()) return {};
++    const int w = image.width(), h = image.height();
++    uint64_t hash = 14695981039346656037ull;
++    const auto mix = [&](int x) {
++        hash ^= static_cast<uint64_t>(x);
++        hash *= 1099511628211ull;
++    };
++    mix(w);
++    mix(h);
++    bool allBlack = true, centerBlack = true;
++    for (int y = 0; y < 16; ++y)
++        for (int x = 0; x < 16; ++x) {
++            const QRgb px = image.pixel(x * (w - 1) / 15, y * (h - 1) / 15);
++            const int rgb = int(px & 0x00ffffffu);
++            mix(rgb);
++            allBlack = allBlack && rgb == 0;
++        }
++    const int cw = std::min(w, 192), ch = std::min(h, 192);
++    for (int y = 0; y < 8; ++y)
++        for (int x = 0; x < 8; ++x) {
++            const int sx = (w - cw) / 2 + x * (cw - 1) / 7, sy = (h - ch) / 2 + y * (ch - 1) / 7;
++            const int rgb = int(image.pixel(sx, sy) & 0x00ffffffu);
++            mix(rgb);
++            centerBlack = centerBlack && rgb == 0;
++        }
++    return FrameSample{hash, allBlack, centerBlack, true, image.size()};
++}
++void HostFrameGeneration::observeSample(Trace& trace, const FrameSample& s) {
++    if (!s.valid) return;
++    if (trace.seen && trace.lastHash != s.hash) ++trace.changes;
++    trace.seen = true;
++    trace.lastHash = s.hash;
++    trace.size = s.size;
++    ++trace.frames;
++    trace.black += s.black;
++    trace.centerBlack += s.centerBlack;
++}
++void HostFrameGeneration::observe(Trace& trace, const QImage& image) {
++    observeSample(trace, sample(image));
++}
++void HostFrameGeneration::traceReport(Trace& trace, const char* name) {
++    qInfo() << "Host FG QA sample" << name << "size" << trace.size
++            << "sampled/hash-changes/all-black/center-black" << trace.frames << trace.changes
++            << trace.black << trace.centerBlack << "last sampled RGB hash"
++            << QString::number(trace.lastHash, 16);
++    trace.frames = trace.changes = trace.black = trace.centerBlack = 0;
++}
++void HostFrameGeneration::report() {
++    static const bool stats = qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_STATS") == 1;
++    if (!stats && !mTraceFrames) return;
++    const qint64 now = mClock.nsecsElapsed();
++    if (mReportStart < 0 || now - mReportStart < 1000 * ms) return;
++    const double scale = 1e9 / (now - mReportStart);
++    const auto dropped = mInput.takeDrops();
++    qInfo() << "Host FG QA source events/s" << (mSourceCount + dropped) * scale << "mailbox dropped/s"
++            << dropped * scale << "original paints/s" << mRealPaints * scale << "generated paints/s"
++            << mGeneratedPaints * scale << "submitted/results/stale/invalid/late/deadline/overtaken"
++            << mSubmitted << mResults << mStale << mInvalid << mLate << mDeadlineTimeout << mOvertaken
++            << "worker avg/max ms" << (mResults ? double(mWorkNs) / mResults / ms : 0.0)
++            << double(mMaxWorkNs) / ms
++            << "submit rejected no-ready/hidden/no-prior/period/age/size/duplicate/display" << mNoReady
++            << mHidden << mNoPrior << mBadPeriod << mOldSource << mChangedSize << mDuplicate
++            << mDisplayLimited << "direct" << mDirect << "source period min/avg/max ms"
++            << (mPeriodSamples ? double(mPeriodMin) / ms : 0.0)
++            << (mPeriodSamples ? double(mPeriodSum) / mPeriodSamples / ms : 0.0)
++            << double(mPeriodMax) / ms << "source age min/avg/max ms"
++            << (mAgeSamples ? double(mAgeMin) / ms : 0.0)
++            << (mAgeSamples ? double(mAgeSum) / mAgeSamples / ms : 0.0) << double(mAgeMax) / ms;
++    if (mTraceFrames) {
++        traceReport(mRawSourceTrace, "raw-producer");
++        traceReport(mSourceTrace, "owned-source");
++        traceReport(mPaintTrace, "drawn-QImage");
++        qInfo() << "Host FG QA original Qt boot-cover acknowledged during paints" << mCoveredPaints;
++        mCoveredPaints = 0;
++    }
++    mReportStart = now;
++    mSourceCount = mRealPaints = mGeneratedPaints = 0;
++    mSubmitted = mResults = mStale = mInvalid = mLate = mDeadlineTimeout = mOvertaken = 0;
++    mWorkNs = mMaxWorkNs = 0;
++    mNoReady = mHidden = mBadPeriod = mOldSource = mNoPrior = mChangedSize = mDuplicate =
++        mDisplayLimited = 0;
++    mPeriodSamples = mAgeSamples = 0;
++    mPeriodSum = mAgeSum = mPeriodMax = mAgeMax = 0;
++    mPeriodMin = mAgeMin = std::numeric_limits<qint64>::max();
++}
++}  // namespace android::skin
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+new file mode 100644
+index 0000000..ace6eb5
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#pragma once
++
++#include <QElapsedTimer>
++#include <QImage>
++#include <QObject>
++#include <QTimer>
++#include <condition_variable>
++#include <atomic>
++#include <limits>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <thread>
++#include "android/skin/qt/linux-frame-mailbox.h"
++
++namespace android::skin {
++class HostSpatial;
++// GUI-thread controller. Worker only handles owned, immutable image pairs.
++// The callback publishes presentation images; it must not feed submit().
++class HostFrameGeneration final : public QObject {
++   public:
++    using Present = std::function<void(const QImage&, bool generated)>;
++    using Visible = std::function<bool()>;
++    using DisplayInterval = std::function<qint64()>;
++    explicit HostFrameGeneration(Present present, Visible visible, DisplayInterval displayInterval = {});
++    ~HostFrameGeneration() override;
++    // DirectConnection slots: safe on the screenshot source thread.
++    void enqueueOwnedFrame(const QImage& frame);
++    void enqueueBorrowedFrame(const QImage& frame);
++    void notifyDisplay(uint32_t display);  // screenshot producer thread
++    void resetStream();                    // GUI thread, after source replacement/stoppage
++    static bool requested();
++    qint64 distinctCount() const { return mDistinct; }
++    qint64 paintedCount() const { return mDrawn; }
++    void notePaint(const QImage& drawn, bool covered);
++
++   private:
++    struct Job {
++        uint64_t serial;
++        QImage previous, current;
++        qint64 periodNs;
++    };
++    struct FrameSample {
++        uint64_t hash = 0;
++        bool black = false, centerBlack = false, valid = false;
++        QSize size;
++    };
++    void enqueue(QImage frame, qint64 stamp, uint64_t epoch, FrameSample raw);
++    void drain();
++    void submit(const QImage& frame, qint64 sourceArrivalNs);
++    void workerLoop();
++    void result(uint64_t serial, QImage generated, qint64 workNs);
++    void publishMiddle();
++    void flush();
++    void discardHistory();
++    qint64 latestMiddle() const;
++    void publish(const QImage& frame, bool generated);
++    void report();
++    struct Trace {
++        uint64_t frames = 0, changes = 0, black = 0, centerBlack = 0, lastHash = 0;
++        QSize size;
++        bool seen = false;
++    };
++    static FrameSample sample(const QImage& image);
++    void observeSample(Trace& trace, const FrameSample& sample);
++    void observe(Trace& trace, const QImage& image);
++    void traceReport(Trace& trace, const char* name);
++    void present(const QImage& frame, bool generated);
++    std::unique_ptr<HostSpatial> mSpatial;
++    Present mPresent;
++    Visible mVisible;
++    DisplayInterval mDisplayInterval;
++    QTimer mDeadline, mMiddleTimer, mRealTimer;
++    QElapsedTimer mClock;
++    struct StampedFrame {
++        QImage image;
++        qint64 arrivalNs;
++        uint64_t epoch;
++        FrameSample raw;
++    };
++    std::atomic<uint64_t> mInputEpoch{1};
++    std::atomic<uint32_t> mDisplayId{std::numeric_limits<uint32_t>::max()};
++    uint64_t mGuiEpoch = 0;
++    LatestFrameMailbox<StampedFrame> mInput;
++    QImage mPrevious, mPending, mMiddle;
++    qint64 mLastArrival = -1, mArrival = -1, mPeriod = 0, mReportStart = -1;
++    qint64 mDrawn = 0, mDistinct = 0;
++    qint64 mCadenceNs = 0;
++    int mSlowSamples = 0;
++    bool mDirect = false;
++    uint64_t mSerial = 0, mPublished = 0, mPainted = 0, mSourceCount = 0;
++    uint64_t mGeneratedPaints = 0, mRealPaints = 0;
++    uint64_t mSubmitted = 0, mResults = 0, mStale = 0, mInvalid = 0, mLate = 0, mDeadlineTimeout = 0,
++             mOvertaken = 0;
++    qint64 mWorkNs = 0, mMaxWorkNs = 0;
++    qint64 mMinDwell = 0, mPaintCostNs = 0;
++    uint64_t mNoReady = 0, mHidden = 0, mBadPeriod = 0, mOldSource = 0, mNoPrior = 0, mChangedSize = 0,
++             mDuplicate = 0, mDisplayLimited = 0;
++    uint64_t mPeriodSamples = 0, mAgeSamples = 0;
++    qint64 mPeriodSum = 0, mPeriodMin = std::numeric_limits<qint64>::max(), mPeriodMax = 0;
++    qint64 mAgeSum = 0, mAgeMin = std::numeric_limits<qint64>::max(), mAgeMax = 0;
++    bool mTraceFrames = false;
++    Trace mRawSourceTrace, mSourceTrace, mPaintTrace;
++    uint64_t mCoveredPaints = 0;
++    bool mPublishedGenerated = false, mReady = false, mWasVisible = false;
++    std::mutex mMutex;
++    std::condition_variable mCv;
++    std::optional<Job> mJob;
++    bool mStopping = false;
++    std::thread mWorker;
++};
++}  // namespace android::skin
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
+new file mode 100644
+index 0000000..3166828
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
+@@ -0,0 +1,126 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#include "host-frame-interpolator.h"
++#include <QCoreApplication>
++#include <QDebug>
++#include <QtGlobal>
++#include <cmath>
++#include <cstring>
++#include <vector>
++#ifdef MODAVD_LINUX_VULKAN_FSR
++#include <QLibrary>
++#include "host-frame-size.h"
++#endif
++
++struct HostFrameInterpolator::Impl {
++    QString error;
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    QLibrary library;
++    void* fsr = nullptr;
++    using Open = void* (*)();
++    using Close = void (*)(void*);
++    using Run = const uint8_t* (*)(void*, const uint8_t*, const uint8_t*, int, int, size_t, size_t, bool,
++                                   float, const char**, const char**);
++    Close close = nullptr;
++    Run run = nullptr;
++    ~Impl() {
++        if (fsr) close(fsr);
++    }
++    QImage lastInput;
++    qint64 fsrLastCurrentKey = 0;
++    bool fsrWarned = false, fsrVersionReported = false;
++#endif
++};
++HostFrameInterpolator::HostFrameInterpolator() : m(std::make_unique<Impl>()) {}
++HostFrameInterpolator::~HostFrameInterpolator() = default;
++QString HostFrameInterpolator::lastError() const { return m->error; }
++bool HostFrameInterpolator::initialize() {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    // Resolve only the bundled ABI. A missing backend leaves the original stream usable.
++    m->library.setFileName(QCoreApplication::applicationDirPath() +
++                           QStringLiteral("/lib64/libmodavd-fsr.so"));
++    auto open = reinterpret_cast<Impl::Open>(m->library.resolve("modavd_fg_open"));
++    m->close = reinterpret_cast<Impl::Close>(m->library.resolve("modavd_fg_close"));
++    m->run = reinterpret_cast<Impl::Run>(m->library.resolve("modavd_fg_run"));
++    if (!open || !m->run || !m->close || !(m->fsr = open())) {
++        m->error = m->library.errorString();
++        return false;
++    }
++    return true;
++#else
++    m->error = QStringLiteral("FSR SDK backend not compiled");
++    return false;
++#endif
++}
++QImage HostFrameInterpolator::interpolate(const QImage& a, const QImage& b, float fraction,
++                                          float frameTimeMs) {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    // Explicit FSR never falls through to the custom block match or NVIDIA OF.
++    if (!m->fsr || a.isNull() || b.isNull() || a.size() != b.size() || fraction != 0.5f ||
++        !std::isfinite(frameTimeMs) || frameTimeMs <= 0.0f || a == b)
++        return {};
++    // The previous job's immutable current frame becomes this job's first
++    // input. Cache only prepared pixels, never a borrowed producer buffer.
++    const bool resized = m->lastInput.size() != android::skin::interpolationSize(b.size());
++    if (resized) m->fsrVersionReported = false;
++    const bool discontinuity = resized || a.cacheKey() != m->fsrLastCurrentKey || m->lastInput.isNull();
++    const auto ra = discontinuity ? android::skin::interpolationInput(a) : m->lastInput;
++    const auto rb = android::skin::interpolationInput(b);
++    if (ra.isNull() || rb.isNull() || ra.size() != rb.size()) return {};
++    m->lastInput = rb;
++    const char* error = "";
++    const char* version = "";
++    const auto* generated = m->run(m->fsr, ra.constBits(), rb.constBits(), ra.width(), ra.height(),
++                                   size_t(ra.bytesPerLine()), size_t(rb.bytesPerLine()), discontinuity,
++                                   frameTimeMs, &error, &version);
++    if (!m->fsrVersionReported && *version) {
++        qInfo() << "Host FG actual AMD FSR context" << QString::fromUtf8(version)
++                << "host-flat-plane inputs" << a.size() << "working size" << rb.size();
++        m->fsrVersionReported = true;
++    }
++    if (!generated) {
++        // A reset/failed dispatch leaves the original-pair fallback; don't
++        // guess context history or use the previous custom backend.
++        const QString why = QString::fromUtf8(error);
++        // A clean rejection may already have primed current; the provider also
++        // checks exact byte history, so cache key is never its sole authority.
++        m->fsrLastCurrentKey = why.isEmpty() ? b.cacheKey() : 0;
++        if (!why.isEmpty() && !m->fsrWarned) {
++            qWarning() << "Host FG FSR output unavailable; originals only:" << why;
++            m->fsrWarned = true;
++        }
++        return {};
++    }
++    m->fsrLastCurrentKey = b.cacheKey();
++    const QImage borrowed(generated, ra.width(), ra.height(), ra.width() * 4, QImage::Format_RGBA8888);
++    // Unique means unique RGB content, not just an alpha-channel change.
++    bool sameA = true, sameB = true;
++    for (int y = 0; y < ra.height() && (sameA || sameB); ++y) {
++        const uchar* q = borrowed.constScanLine(y);
++        const uchar* pa = ra.constScanLine(y);
++        const uchar* pb = rb.constScanLine(y);
++        for (int x = 0; x < ra.width() && (sameA || sameB); ++x) {
++            sameA = sameA && !std::memcmp(q + 4 * x, pa + 4 * x, 3);
++            sameB = sameB && !std::memcmp(q + 4 * x, pb + 4 * x, 3);
++        }
++    }
++    if (sameA || sameB) return {};
++    // A failed/blank output must not be presented as a generated frame.
++    bool outputBlack = true, anchorBlack = true;
++    for (int y = 0; y < 8; ++y)
++        for (int x = 0; x < 8; ++x) {
++            const int sx = x * (ra.width() - 1) / 7, sy = y * (ra.height() - 1) / 7;
++            outputBlack = outputBlack && !(borrowed.pixel(sx, sy) & 0xffffffu);
++            anchorBlack =
++                anchorBlack && !(ra.pixel(sx, sy) & 0xffffffu) && !(rb.pixel(sx, sy) & 0xffffffu);
++        }
++    if (outputBlack && !anchorBlack) {
++        m->fsrLastCurrentKey = 0;
++        return {};
++    }
++    // Detach from Vulkan on the worker and prepare the native Qt paint format.
++    return borrowed.convertToFormat(QImage::Format_RGB32);
++#else
++    return {};
++#endif
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
+new file mode 100644
+index 0000000..1785435
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#pragma once
++#include <memory>
++#include <QImage>
++#include <QString>
++
++// Owned and invoked exclusively on the worker thread.
++// Empty image means error, cut or the pair did not produce a novel frame.
++class HostFrameInterpolator final {
++   public:
++    HostFrameInterpolator();
++    ~HostFrameInterpolator();
++    HostFrameInterpolator(const HostFrameInterpolator&) = delete;
++    HostFrameInterpolator& operator=(const HostFrameInterpolator&) = delete;
++
++    bool initialize();
++    QImage interpolate(const QImage& a, const QImage& b, float fraction = 0.5f,
++                       float frameTimeMs = 16.667f);
++    QString lastError() const;
++
++   private:
++    struct Impl;
++    std::unique_ptr<Impl> m;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-size.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-size.h
+new file mode 100644
+index 0000000..66ba550
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-size.h
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <QImage>
++#include <cstring>
++#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
++#include <tmmintrin.h>
++#endif
++
++namespace android::skin {
++// Only downsample generated images. Require the exact aspect ratio because the
++// lean window uses the image itself to compute the viewport on every paint.
++inline QSize interpolationSize(QSize size) {
++    if (size == QSize(1920, 1080) || size == QSize(1080, 1920))
++        return QSize(size.width() / 2, size.height() / 2);
++    const auto limit = size.width() >= size.height() ? QSize(1280, 720) : QSize(720, 1280);
++    if (size.width() <= limit.width() && size.height() <= limit.height()) return size;
++    const auto work = size.scaled(limit, Qt::KeepAspectRatio);
++    if (work.width() < 64 || work.height() < 64 ||
++        qint64(work.width()) * size.height() != qint64(work.height()) * size.width())
++        return size;
++    return work;
++}
++
++#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
++// Average exact 2x2 blocks. An unaligned 16-byte load covers four RGB
++// pixels and part of the next group, so handle the final group separately.
++template <int Bpp>
++__attribute__((target("ssse3"))) inline void shrinkHalf(const QImage& src, QImage& dst) {
++    const auto indices = Bpp == 3 ? _mm_setr_epi8(0, 3, 1, 4, 2, 5, -1, -1, 6, 9, 7, 10, 8, 11, -1, -1)
++                                  : _mm_setr_epi8(0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15);
++    const auto one = _mm_set1_epi8(1);
++    const auto opaque = _mm_set1_epi32(Bpp == 3 ? int(0xff000000u) : 0);
++    const int width = src.width();
++    for (int y = 0; y < dst.height(); ++y) {
++        const auto* a = src.constScanLine(2 * y);
++        const auto* b = src.constScanLine(2 * y + 1);
++        auto* row = dst.scanLine(y);
++        for (int x = 0; x < width; x += 4) {
++            __m128i p{}, q{};
++            if (Bpp == 3 && x + 4 == width) {
++                std::memcpy(&p, a + x * Bpp, 12);
++                std::memcpy(&q, b + x * Bpp, 12);
++            } else {
++                p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + x * Bpp));
++                q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + x * Bpp));
++            }
++            const auto top = _mm_maddubs_epi16(_mm_shuffle_epi8(p, indices), one);
++            const auto bottom = _mm_maddubs_epi16(_mm_shuffle_epi8(q, indices), one);
++            const auto sum = _mm_add_epi16(_mm_add_epi16(top, bottom), _mm_set1_epi16(2));
++            const auto avg = _mm_srli_epi16(sum, 2);
++            _mm_storel_epi64(reinterpret_cast<__m128i*>(row + x * 2),
++                             _mm_or_si128(opaque, _mm_packus_epi16(avg, avg)));
++        }
++    }
++}
++#endif
++
++inline QImage interpolationInput(const QImage& src) {
++    const auto target = interpolationSize(src.size());
++    if (target == src.size()) return src.convertToFormat(QImage::Format_RGBA8888);
++#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
++    const bool halfSize =
++        target.width() * 2 == src.width() && target.height() * 2 == src.height() && src.width() % 4 == 0;
++    if (halfSize && (src.format() == QImage::Format_RGB888 || src.format() == QImage::Format_RGBA8888) &&
++        __builtin_cpu_supports("ssse3")) {
++        QImage out(target, QImage::Format_RGBA8888);
++        if (out.isNull()) return {};
++        if (src.format() == QImage::Format_RGB888)
++            shrinkHalf<3>(src, out);
++        else
++            shrinkHalf<4>(src, out);
++        return out;
++    }
++#endif
++    return src.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
++        .convertToFormat(QImage::Format_RGBA8888);
++}
++}  // namespace android::skin
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-spatial.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-spatial.h
+new file mode 100644
+index 0000000..16d68e1
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-spatial.h
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <QCoreApplication>
++#include <QImage>
++#include <QLibrary>
++#include <QThread>
++#include <functional>
++#include <optional>
++
++namespace android::skin {
++// The GPU work and mapped-buffer copy stay off the GUI thread. At most one
++// frame is running and one is pending, even when the event loop falls behind.
++class HostSpatial final : public QObject {
++    struct Worker final : QObject {
++        QLibrary library{QCoreApplication::applicationDirPath() +
++                         QStringLiteral("/lib64/libmodavd-fsr.so")};
++        using Open = void* (*)();
++        using Close = void (*)(void*);
++        using Run = const uint8_t* (*)(void*, const uint8_t*, unsigned, unsigned, unsigned, unsigned,
++                                       bool);
++        Close close = nullptr;
++        Run run = nullptr;
++        void* context = nullptr;
++        bool init() {
++            auto open = reinterpret_cast<Open>(library.resolve("modavd_sr_open"));
++            close = reinterpret_cast<Close>(library.resolve("modavd_sr_close"));
++            run = reinterpret_cast<Run>(library.resolve("modavd_sr_run"));
++            if (open && close && run) context = open();
++            return context;
++        }
++        ~Worker() override {
++            if (context) close(context);
++        }
++        QImage scale(const QImage& image, QSize size, bool generated) {
++            const auto rgba = image.convertToFormat(QImage::Format_RGBA8888);
++            if (rgba.isNull() || rgba.bytesPerLine() != rgba.width() * 4) return {};
++            const auto* pixels = run(context, rgba.constBits(), rgba.width(), rgba.height(),
++                                     size.width(), size.height(), generated);
++            if (!pixels) return {};
++            // Detach from the mapped output before the next dispatch.
++            return QImage(pixels, size.width(), size.height(), size.width() * 4, QImage::Format_RGBA8888)
++                .convertToFormat(QImage::Format_RGB32);
++        }
++    };
++    struct Task {
++        QImage image;
++        QSize target;
++        bool generated;
++        uint64_t epoch;
++    };
++    using Present = std::function<void(const QImage&, bool)>;
++    QThread thread;
++    Worker* worker = new Worker;
++    Present present;
++    int edge;
++    bool ready = false, busy = false;
++    uint64_t epoch = 0;
++    QSize lastSource;
++    std::optional<Task> pending;
++
++    void dispatch(Task task) {
++        busy = true;
++        QMetaObject::invokeMethod(
++            worker,
++            [this, task = std::move(task)] {
++                auto output = worker->scale(task.image, task.target, task.generated);
++                QMetaObject::invokeMethod(
++                    this,
++                    [this, task, output = std::move(output)] {
++                        busy = false;
++                        if (output.isNull()) ready = false;
++                        if (task.epoch == epoch)
++                            present(output.isNull() ? task.image : output, task.generated);
++                        if (pending) {
++                            auto next = std::move(*pending);
++                            pending.reset();
++                            if (ready)
++                                dispatch(std::move(next));
++                            else
++                                present(next.image, next.generated);
++                        }
++                    },
++                    Qt::QueuedConnection);
++            },
++            Qt::QueuedConnection);
++    }
++
++   public:
++    HostSpatial(int target, Present callback) : present(std::move(callback)), edge(target) {
++        worker->moveToThread(&thread);
++        connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
++        thread.start();
++        QMetaObject::invokeMethod(
++            worker,
++            [this] {
++                bool ok = worker->init();
++                QMetaObject::invokeMethod(this, [this, ok] { ready = ok; }, Qt::QueuedConnection);
++            },
++            Qt::QueuedConnection);
++    }
++    ~HostSpatial() override {
++        thread.quit();
++        thread.wait();
++    }
++    void reset() {
++        ++epoch;
++        pending.reset();
++    }
++    void submit(const QImage& image, bool generated, QSize source) {
++        if (lastSource != source) {
++            reset();
++            lastSource = source;
++        }
++        const int shortEdge = std::min(source.width(), source.height());
++        if (!ready || shortEdge <= 0 || shortEdge >= edge) {
++            present(image, generated);
++            return;
++        }
++        const QSize size(qRound(source.width() * double(edge) / shortEdge),
++                         qRound(source.height() * double(edge) / shortEdge));
++        if (size.width() > 4096 || size.height() > 4096 || size.width() * size.height() > 4096 * 2160) {
++            present(image, generated);
++            return;
++        }
++        Task task{image, size, generated, epoch};
++        if (!busy)
++            dispatch(std::move(task));
++        else if (!pending || !generated)
++            pending = std::move(task);
++    }
++};
++}  // namespace android::skin
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/linux-frame-mailbox.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/linux-frame-mailbox.h
+new file mode 100644
+index 0000000..5217f75
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/linux-frame-mailbox.h
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#pragma once
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <utility>
++
++namespace android::skin {
++// A producer offers owned immutable frames. The GUI consumer receives only
++// the latest value. offer() returns true to request a single queued drain.
++// take() clears that notification slot before consuming. Producers can then
++// post at most one new drain while the old GUI callback is executing.
++template <class T>
++class LatestFrameMailbox {
++   public:
++    bool offer(T frame) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mClosed) return false;
++        if (mLatest) ++mDropped;
++        mLatest = std::move(frame);
++        if (mPosted) return false;
++        mPosted = true;
++        return true;
++    }
++    std::optional<T> take() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mPosted = false;
++        auto value = std::move(mLatest);
++        mLatest.reset();
++        return value;
++    }
++    void cancel() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mLatest) ++mDropped;
++        mLatest.reset();
++        mPosted = false;
++    }
++    uint64_t takeDrops() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        const auto drops = mDropped;
++        mDropped = 0;
++        return drops;
++    }
++    void close() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mClosed = true;
++        mPosted = false;
++        mLatest.reset();
++    }
++
++   private:
++    std::mutex mMutex;
++    std::optional<T> mLatest;
++    uint64_t mDropped = 0;
++    bool mPosted = false, mClosed = false;
++};
++}  // namespace android::skin

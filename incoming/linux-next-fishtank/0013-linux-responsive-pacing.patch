@@ -1,0 +1,117 @@
+From 850c922204ea021d279e99bd9a90aba9fe12a22c Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:29:23 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E7=BC=A9=E7=9F=AD=E8=87=AA=E9=80=82?=
+ =?UTF-8?q?=E5=BA=94=E8=A1=A5=E5=B8=A7=E6=97=B6=E5=8E=9F=E5=B8=A7=E7=9A=84?=
+ =?UTF-8?q?=E6=8E=92=E9=98=9F=E6=97=B6=E9=97=B4?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../android/skin/qt/host-frame-generation.cpp | 61 ++++++++++++++++---
+ 1 file changed, 51 insertions(+), 10 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+index 7eae9ff..798acbf7 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+@@ -125,8 +125,12 @@ void HostFrameGeneration::drain() {
+             mGuiEpoch = latest->epoch;
+         }
+         if (previous) {
+-            if (mGridStep && previous->epoch == mGuiEpoch &&
+-                mClock.nsecsElapsed() - previous->arrivalNs <= 2 * mGridStep) {
++            // Retain a recent pair during worker startup too. Otherwise
++            // the first busy event loop can lose an original before the
++            // grid has collected enough samples to start.
++            const qint64 ageLimit = mGridStep ? 2 * mGridStep : 10 * ms;
++            if (mAdaptiveCap && previous->epoch == mGuiEpoch &&
++                mClock.nsecsElapsed() - previous->arrivalNs <= ageLimit) {
+                 if (mTraceFrames) observeSample(mRawSourceTrace, previous->raw);
+                 submit(previous->image, previous->arrivalNs);
+             } else {
+@@ -258,9 +262,34 @@ void HostFrameGeneration::tickGrid() {
+     const qint64 now = mClock.nsecsElapsed();
+     // Never replay a backlog after a blocked GUI thread or a hidden window.
+     while (mSlots.size() > 1 && mSlots[1].time <= now + mGridStep / 3) {
+-        mSlots.pop_front();
++        // If only a generated frame is about to overtake a fresh
++        // original, sacrifice the generated frame instead.
++        if (!mSlots.front().phase && mSlots[1].phase && now - mSlots.front().time < mGridStep)
++            mSlots.erase(mSlots.begin() + 1);
++        else
++            mSlots.pop_front();
+         ++mOvertaken;
+     }
++    // Allow a late phase only when the next original can stay on time.
++    // Divide the remaining space between phases instead of painting a burst.
++    const auto& next = mSlots.front();
++    if (next.phase && mAdaptiveCap >= 3 && mSlots.size() > 1) {
++        size_t remaining = 1;
++        while (remaining < mSlots.size() && mSlots[remaining].phase) ++remaining;
++        if (remaining < mSlots.size()) {
++            const qint64 left = mSlots[remaining].time - now;
++            const auto budget = std::min<qint64>(next.time + mGridStep * 3 / 5 - now,
++                                                 left - qint64(remaining) * mGridStep / 2);
++            if (next.image.isNull() && budget > 0) {
++                mGridTimer.start(delayMs(budget));
++                return;
++            }
++            if (!next.image.isNull() && now > next.time + ms) {
++                for (size_t i = 1; i < remaining; ++i)
++                    mSlots[i].time = now + left * qint64(i) / qint64(remaining);
++            }
++        }
++    }
+     auto slot = std::move(mSlots.front());
+     mSlots.pop_front();
+     if (!slot.image.isNull()) publish(slot.image, slot.phase != 0);
+@@ -293,10 +322,12 @@ bool HostFrameGeneration::scheduleGrid(const QImage& frame, qint64 stamp, qint64
+     }
+     if (!active && ++mGridCandidates < 5) return false;
+     const qint64 now = mClock.nsecsElapsed();
+-    // Low rates on a 165 Hz guest often alternate 12 and 24 ms apart.
+-    // Give the worker extra time only when necessary. On a 144 Hz screen
+-    // the lookahead grows from 24.3 ms at 120 FPS to at most 28 ms.
+-    const qint64 lead = multi ? std::max(step * 7 / 2, std::min(mCadenceNs + 10 * ms, 28 * ms))
++    // Allow about 5 ms for GPU work. React to a longer source interval
++    // without waiting for the running mean, but never add more than 4 ms
++    // for a single late sample or move an already queued original.
++    const auto normal = mCadenceNs + 5 * ms;
++    const auto estimate = std::clamp(period, normal, normal + 4 * ms);
++    const qint64 lead = multi ? std::clamp<qint64>(estimate, 12 * ms, 20 * ms)
+                               : step * 7 / 2;
+     if (!active) {
+         mGridStep = step;
+@@ -322,10 +353,13 @@ bool HostFrameGeneration::scheduleGrid(const QImage& frame, qint64 stamp, qint64
+     if (multi && wasEmpty && mGridTime < now) {
+         // Ignore expired ticks before computing the phase count. Never
+         // spend the next pair trying to catch up to an empty display slot.
+-        mGridTime += (now + 2 * ms - mGridTime) / step * step;
++        mGridTime += (now - mGridTime) / step * step;
+     }
+-    // Round both anchors onto the display clock without repeating pixels.
+-    const qint64 ticks = (mFilteredStamp + lead - mGridTime + step / 2) / step;
++    // Do not let a lagging estimate pull a slow pair's deadline earlier
++    // than its actual arrival allows. The display grid itself stays fixed.
++    const auto anchor = multi && period >= 2 * step ? std::max(mFilteredStamp, stamp)
++                                                    : mFilteredStamp;
++    const qint64 ticks = (anchor + lead - mGridTime + step / 2) / step;
+     const int factor = int(std::clamp<qint64>(ticks, 1, mAdaptiveCap));
+     const uint64_t serial = ++mSerial;
+     if (factor > 1) {
+@@ -534,6 +568,13 @@ void HostFrameGeneration::result(uint64_t serial, std::vector<QImage> generated,
+                 ++mInvalid;
+         }
+         if (!found) ++mStale;
++        // A result received in the grace interval can go straight to
++        // the pending display slot, without restarting the original clock.
++        if (found && mAdaptiveCap >= 3 && mSlots.front().serial == serial &&
++            mSlots.front().phase && mSlots.front().time <= mClock.nsecsElapsed()) {
++            mGridTimer.stop();
++            tickGrid();
++        }
+         return;
+     }
+     if (serial != mSerial || mPending.isNull()) {

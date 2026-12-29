@@ -1,0 +1,603 @@
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 7da75c6..367f718 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -12,6 +12,12 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++#ifdef MODAVD_LINUX_VULKAN_FSR
++#include <QFileInfo>
++#include <QLibrary>
++#include <cstdio>
++#include <cstring>
++#endif
+ #include <thread>
+ #include "aemu/base/Debug.h"
+ #include "aemu/base/ProcessControl.h"
+@@ -552,6 +558,27 @@ extern "C" int modavdHostFgCapabilitiesJson();
+ int main(int argc, char* argv[]) {
+ #ifdef _WIN32
+     if(argc==2&&strcmp(argv[1],"--host-fg-capabilities-json")==0)return modavdHostFgCapabilitiesJson();
++#elif defined(MODAVD_LINUX_VULKAN_FSR)
++    if (argc == 2 && !std::strcmp(argv[1], "--host-nvof-capabilities-json")) {
++        const QString path = QFileInfo(QStringLiteral("/proc/self/exe")).canonicalPath();
++        if (path.isEmpty()) return 1;
++        QLibrary lib(path + QStringLiteral("/lib64/libmodavd-nvof.so"));
++        auto probe = reinterpret_cast<int (*)()>(lib.resolve("modavd_nvof_probe"));
++        int cap = probe ? probe() : 0;
++        std::printf(R"({"schema":1,"nvof":{"available":%s,"max_multiplier":%d}})" "\n",
++                    cap >= 2 ? "true" : "false", cap);
++        return 0;
++    }
++    if (argc == 2 && !std::strcmp(argv[1], "--host-fg-capabilities-json")) {
++        const QString path = QFileInfo(QStringLiteral("/proc/self/exe")).canonicalPath();
++        if (path.isEmpty()) return 1;
++        QLibrary lib(path + QStringLiteral("/lib64/libmodavd-fsr.so"));
++        auto probe = reinterpret_cast<int (*)()>(lib.resolve("modavd_fsr_probe"));
++        const int bits = probe ? probe() : 0;
++        std::printf(R"({"schema":1,"fsr":{"available":%s,"max_multiplier":%d},"fsr1":%s})" "\n",
++                    bits & 1 ? "true" : "false", bits & 4 ? 6 : 2, bits & 2 ? "true" : "false");
++        return 0;
++    }
+ #endif
+     base_configure_logs(kLogDefaultOptions);
+     injectFishtankConsoleAgents();
+@@ -705,6 +732,12 @@ int main(int argc, char* argv[]) {
+         }
+ #endif
+         syncDisplayModeWithBackend(window);
++#ifdef MODAVD_LINUX_PLAYER
++        if (!opts->qt_hide_window) {
++            extern void attachMappings(EmulatorQtWindow*, int, const std::string&);
++            attachMappings(window, android_serial_number_port, avdId);
++        }
++#endif
+         // Connect outbound UI resizable display switches to setDisplayMode. When the user
+         // selects a new preset size in the local UI tool window, this signal automatically
+         // updates the remote emulator backend to reflect the newly chosen form factor.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 145ea44..82a1d10 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -10,7 +10,13 @@
+  ** GNU General Public License for more details.
+  */
+ 
++#ifdef MODAVD_LINUX_VULKAN_FSR
++#include "host-frame-refresh.h"
++#endif
+ #include "android/skin/qt/emulator-qt-window.h"
++#include <QWindow>
++#include <QScreen>
++#include <cmath>
+ 
+ #include "aemu/base/Optional.h"
+ #include "aemu/base/async/ThreadLooper.h"
+@@ -151,6 +157,7 @@
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ #ifdef __linux__
+@@ -1317,7 +1324,7 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+     // reach the window.
+     mSafeShutdown->detach();
+     if (mEngineExitCleanup) {
+-        auto cleanup = std::move(mEngineExitCleanup);
++        auto cleanup = std::exchange(mEngineExitCleanup, {});
+         cleanup();
+     }
+     if (mStreamer) {
+@@ -1325,6 +1332,8 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+     }
+ #ifdef _WIN32
+     mHostNative.reset();
++#elif defined(MODAVD_LINUX_VULKAN_FSR)
++    mHostFrameGen.reset();
+ #endif
+     if (mHostIme) {
+         mHostIme->unsubscribe();
+@@ -2080,6 +2089,9 @@ void EmulatorQtWindow::tabletEvent(QTabletEvent* event) {
+ // are running frameless.
+ 
+ void EmulatorQtWindow::maskWindowFrame() {
++#ifdef __linux__
++    if (property("modavdLean").toBool()) return;
++#endif
+     bool haveFrame = hasFrame();
+     Qt::WindowFlags flags = mContainer.windowFlags();
+ 
+@@ -2238,6 +2250,41 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+     QPainter painter(this);
+     QRect bg(QPoint(0, 0), this->size());
+     painter.fillRect(bg, Qt::black);
++#ifdef __linux__
++    if (property("modavdLean").toBool()) {
++        if (mGuestScreen.isNull()) return;
++        const int turns = property("modavdQuarterTurns").toInt();
++        auto bounds = bg.size();
++        if (turns % 2) bounds.transpose();
++        const auto imageSize = mGuestScreen.frameSize().scaled(bounds, Qt::KeepAspectRatio);
++        painter.translate(bg.width() * 0.5, bg.height() * 0.5);
++        painter.rotate(-90 * turns);
++        const auto dpr = devicePixelRatioF();
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        // Use the same bilinear draw for both kinds of frames. A separate
++        // pre-scale on originals alone causes alternating long and short paints.
++        // Keep the area filter for text when shrinking by more than 2:1.
++        const auto source = mGuestScreen.frameSize();
++        const bool generated = !mGeneratedGuestFrame.isNull();
++        if (mHostFrameGen && (generated || (imageSize.width() * dpr * 2 >= source.width() &&
++                                            imageSize.height() * dpr * 2 >= source.height()))) {
++            const auto& image = generated ? mGeneratedGuestFrame : mGuestScreen.scaledTo(source, 1.0);
++            const QRectF dst(-imageSize.width() * 0.5, -imageSize.height() * 0.5,
++                             imageSize.width(), imageSize.height());
++            painter.setRenderHint(QPainter::SmoothPixmapTransform);
++            painter.drawImage(dst, image);
++            mHostFrameGen->notePaint(image, false);
++            return;
++        }
++#endif
++        const auto& image = mGuestScreen.scaledTo(imageSize * dpr, dpr);
++        painter.drawImage(QPointF(-imageSize.width() * 0.5, -imageSize.height() * 0.5), image);
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) mHostFrameGen->notePaint(image, false);
++#endif
++        return;
++    }
++#endif
+ 
+     if (mBackingSurface) {
+         double dpr = 1.0;
+@@ -2304,6 +2351,9 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+         {
+             const QImage& guestScreen = mGuestScreen.scaledTo(drawSize, dpr);
+             painter.drawImage(topLeft, guestScreen);
++#ifdef MODAVD_LINUX_VULKAN_FSR
++            if (mHostFrameGen) mHostFrameGen->notePaint(guestScreen, false);
++#endif
+         }
+         if (!mRotatedScreenMaskPixmap.isNull()) {
+             painter.drawPixmap(r, mRotatedScreenMaskPixmap);
+@@ -2331,6 +2381,10 @@ void EmulatorQtWindow::raise() {
+ }
+ 
+ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    mGeneratedGuestFrame = {};
++    if (mHostFrameGen) mHostFrameGen->resetStream();
++#endif
+     mSharedMemoryRenderer.reset(renderer);
+     if (mSharedMemoryRenderer) {
+         // Connect the signal from the renderer to our slot.
+@@ -2342,6 +2396,13 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
+                     &android::skin::HostNativeFrameWindow::enqueueBorrowedFrame,
+                     Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
+         } else
++#elif defined(MODAVD_LINUX_VULKAN_FSR)
++        if (mHostFrameGen) {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    mHostFrameGen.get(),
++                    &android::skin::HostFrameGeneration::enqueueBorrowedFrame,
++                    Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++        } else
+ #endif
+         {
+             connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+@@ -2374,6 +2435,42 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                                       mGameFps && mGameFps->running());
+             });
+     }
++#elif defined(MODAVD_LINUX_VULKAN_FSR)
++    if (android::skin::HostFrameGeneration::requested()) {
++        // Stop and join the old screenshot producer before replacing its receiver.
++        if (mStreamer) mStreamer.reset();
++        mHostFrameGen.reset();
++        mGeneratedGuestFrame = {};
++        mHostFrameGen = std::make_unique<android::skin::HostFrameGeneration>(
++            [this](const QImage& image, bool generated) {
++                if (generated && property("modavdLean").toBool() && !mGuestScreen.isNull()) {
++                    mGeneratedGuestFrame = image;
++                } else {
++                    mGeneratedGuestFrame = {};
++                    mGuestScreen.setFrame(image);
++                }
++                if (isVisible() && !window()->isMinimized() &&
++                    qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_SYNC_PAINT") != 0)
++                    repaint(); // QA only: avoid QWidget::update coalescing.
++                else
++                    update();
++            },
++            [this] { return isVisible() && !window()->isMinimized(); },
++            [this, lastPeriod = qint64(0)]() mutable -> qint64 {
++                const auto* handle = window()->windowHandle();
++                const auto* screen = handle ? handle->screen() : nullptr;
++                const double hz = screen ? screen->refreshRate() : 0.0;
++                const auto* hw = getConsoleAgents()->settings->hw();
++                const int target = hw ? hw->hw_lcd_vsync : 0;
++                const qint64 period = android::skin::hostRefreshInterval(hz, target);
++                if (period > 0 && period != lastPeriod) {
++                    qInfo() << "Host FG screen / instance / effective Hz" << hz << target
++                            << 1e9 / period;
++                }
++                lastPeriod = period;
++                return period;
++            });
++    }
+ #endif
+     using android::emulation::control::Image;
+     using android::emulation::control::ImageFormat;
+@@ -2384,6 +2481,12 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                 &android::skin::HostNativeFrameWindow::enqueueOwnedFrame,
+                 Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
+     } else
++#elif defined(MODAVD_LINUX_VULKAN_FSR)
++    if (mHostFrameGen) {
++        connect(this, &EmulatorQtWindow::frameReady, mHostFrameGen.get(),
++                &android::skin::HostFrameGeneration::enqueueOwnedFrame,
++                Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++    } else
+ #endif
+     {
+         connect(this, &EmulatorQtWindow::frameReady, this,
+@@ -2419,6 +2522,12 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                     &android::skin::HostNativeFrameWindow::enqueueBorrowedFrame,
+                     Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
+         } else
++#elif defined(MODAVD_LINUX_VULKAN_FSR)
++        if (mHostFrameGen) {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    mHostFrameGen.get(), &android::skin::HostFrameGeneration::enqueueBorrowedFrame,
++                    Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++        } else
+ #endif
+         {
+             connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+@@ -2430,6 +2539,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+             ? std::make_shared<std::atomic<int>>(guest_present_fps_wire::kUnknownRate)
+             : nullptr;
+     if (fps) mGameFps = std::make_unique<FishtankGameFps>(this, fps);
++#ifdef __linux__
++    mPrimaryFrameSequence.store(-1, std::memory_order_relaxed);
++#endif
+     mStreamer = std::make_unique<SharedStreamEmulator>(
+             shm_handle,
+             [this, transport_type, fps](const Image* image) {
+@@ -2448,6 +2560,22 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+ #ifdef _WIN32
+                 if (mHostNative)
+                     mHostNative->notifyDisplay(static_cast<uint32_t>(image->format().display()));
++#endif
++#ifdef MODAVD_LINUX_VULKAN_FSR
++                if (mHostFrameGen) mHostFrameGen->notifyDisplay(uint32_t(image->format().display()));
++#endif
++#ifdef __linux__
++                const auto& fmt = image->format();
++                const bool primary = fmt.display() == 0 && fmt.width() && fmt.height();
++                mPrimaryFrameSequence.store(primary ? int64_t(image->seq()) : -1,
++                                            std::memory_order_relaxed);
++                const QRect spec(int(fmt.rotation().rotation()), 0, fmt.width(), fmt.height());
++                if (spec != mMappingFrame) {
++                    mMappingFrame = spec;
++                    QMetaObject::invokeMethod(this, [this, spec]() {
++                        setProperty("mappingFrame", spec);
++                    }, Qt::QueuedConnection);
++                }
+ #endif
+                 if (transport_type == StreamTransport::MMAP) {
+                     mSharedMemoryRenderer->update(image->format().width(),
+@@ -2814,7 +2942,7 @@ void EmulatorQtWindow::slot_clearInstance() {
+     mDecoupledExitPolicy->markClosed();
+     mEngineExitTimer.stop();
+     if (mEngineExitCleanup) {
+-        auto cleanup = std::move(mEngineExitCleanup);
++        auto cleanup = std::exchange(mEngineExitCleanup, {});
+         cleanup();
+     }
+     if (mStreamer) {
+@@ -2822,6 +2950,10 @@ void EmulatorQtWindow::slot_clearInstance() {
+     }
+ #ifdef _WIN32
+     mHostNative.reset();
++#elif defined(MODAVD_LINUX_VULKAN_FSR)
++    // The producer is joined, so pending GUI drains and GPU work cannot outlive
++    // this receiver or the Qt platform teardown.
++    mHostFrameGen.reset();
+ #endif
+ #ifndef __APPLE__
+     if (mToolWindow) {
+@@ -3230,6 +3362,9 @@ void EmulatorQtWindow::setPortraitBootFrame(const QSize& target,
+ 
+ void EmulatorQtWindow::slot_setWindowSize(int w, int h, QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
++#ifdef __linux__
++    if (property("modavdLean").toBool()) return;
++#endif
+     const QSize chrome = ToolWindow::windowChrome();
+     mContainer.resize(w + chrome.width(), h + chrome.height());
+ }
+@@ -3309,6 +3444,16 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+         }
+     }
+ 
++#ifdef __linux__
++    if (property("modavdLean").toBool()) {
++        if (mFirstShowWindowCall) {
++            mFirstShowWindowCall = false;
++            mContainer.show();
++            QFrame::show();
++        }
++        return;
++    }
++#endif
+     if (mFirstShowWindowCall &&
+         getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui) {
+         // 创建顶层窗口时就使用初始缩放所依据的屏幕，避免按前台屏幕的
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 46d9032..73c4673 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -30,6 +30,8 @@
+ #include "android/skin/qt/guest-screen-image.h"
+ #ifdef _WIN32
+ #include "android/skin/qt/host-native-frame-window.h"
++#elif defined(MODAVD_LINUX_VULKAN_FSR)
++#include "android/skin/qt/host-frame-generation.h"
+ #endif
+ #include "android/skin/qt/modavd-keymap.h"
+ #include "android/skin/qt/error-dialog.h"
+@@ -551,6 +553,26 @@ public slots:
+     bool event(QEvent* ev) override;  // Used to resume the MV on un-minimize
+ 
+ public:
++#ifdef __linux__
++    // Preview's streamScreenshot sequence advances for renderer frames, not
++    // for sensor-only messages or for Qt expose/paint events.
++    int64_t distinctFrameSequence() const {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) return mHostFrameGen->distinctCount();
++#endif
++        return -1;
++    }
++    int64_t paintedFrameSequence() const {
++#ifdef MODAVD_LINUX_VULKAN_FSR
++        if (mHostFrameGen) return mHostFrameGen->paintedCount();
++#endif
++        return -1;
++    }
++    int64_t primaryFrameSequence() const {
++        return mPrimaryFrameSequence.load(std::memory_order_relaxed);
++    }
++#endif
++
+     bool isMainThreadRunning() const {
+         return mMainLoopThread && mMainLoopThread->isRunning();
+     }
+@@ -571,6 +593,9 @@ signals:
+ 
+ private:
+     std::unique_ptr<SharedMemoryRenderer> mSharedMemoryRenderer;
++#ifdef __linux__
++    std::atomic<int64_t> mPrimaryFrameSequence{-1};
++#endif
+     std::unique_ptr<SharedStreamEmulator> mStreamer;
+     std::atomic<uint32_t> mActiveDisplayId{0};
+     QPixmap mScreenMaskPixmap;
+@@ -666,6 +691,13 @@ private:
+     std::unique_ptr<FishtankGameFps> mGameFps;
+ #ifdef _WIN32
+     std::unique_ptr<android::skin::HostNativeFrameWindow> mHostNative;
++#endif
++#ifdef MODAVD_LINUX_VULKAN_FSR
++    std::unique_ptr<android::skin::HostFrameGeneration> mHostFrameGen;
++    QImage mGeneratedGuestFrame;
++#endif
++#ifdef __linux__
++    QRect mMappingFrame;
+ #endif
+     QPixmap mScaledBackingImage;
+     bool mBackingBitmapChanged = true;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 3df8116..ec404b6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -421,6 +421,9 @@ void reportWindowCapabilities(quintptr window, QJsonObject capabilities, const Q
+ bool hasEditorContext() {
+ #ifdef _WIN32
+     return QDir::isAbsolutePath(documentPath());
++#elif defined(__linux__)
++    const auto root = qEnvironmentVariable("MODAVD_FISHTANK_ROOT");
++    return QDir::isAbsolutePath(root) && QFileInfo(root + "/modavd").isExecutable();
+ #else
+     return false;
+ #endif
+@@ -432,6 +435,9 @@ bool isStandaloneSnapshot() {
+     const QString document = documentPath();
+     bool validInstance = false;
+     const int instance = qEnvironmentVariableIntValue("MODAVD_KEYMAP_INSTANCE", &validInstance);
++#ifdef __linux__
++    if (hasEditorContext()) return false;
++#endif
+     const auto owner = QJsonDocument::fromJson(
+         qEnvironmentVariable("MODAVD_KEYMAP_MANAGED_CONTEXT").toUtf8()).object();
+     return !validInstance || instance < 0 || !QDir::isAbsolutePath(root) ||
+@@ -441,7 +447,24 @@ bool isStandaloneSnapshot() {
+ 
+ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& document,
+                       std::function<void(QString)> finished) {
+-#ifdef _WIN32
++#ifdef __linux__
++    Q_UNUSED(owner);
++    // Export profiles only, just like the Windows CLI import format.
++    QJsonObject copy{{"format", "modavd-keymap"}, {"schemaVersion", 1},
++                     {"profiles", document.value("profiles")}};
++    const auto bytes = QJsonDocument(copy).toJson(QJsonDocument::Compact);
++    QFile file(path);
++    if (!QDir::isAbsolutePath(path) || !path.endsWith(".modavd-keymap.json") ||
++        bytes.size() > kMaxDocumentBytes || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
++        finished(message("Choose a new .modavd-keymap.json file.", "请选择新的 .modavd-keymap.json 文件。"));
++    } else if (file.write(bytes) != bytes.size() || !file.flush()) {
++        file.remove();
++        finished(message("Could not create the copy. Your draft is still open.",
++                         "无法创建副本，草稿仍然保留。"));
++    } else {
++        finished({});
++    }
++#elif defined(_WIN32)
+     if (const auto error = guestKeyEditError(document); !error.isEmpty()) {
+         finished(error);
+         return;
+@@ -554,7 +577,14 @@ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& docum
+ }
+ 
+ QJsonObject loadDocument(QString* error) {
+-    QFile file(documentPath());
++    auto path = documentPath();
++#ifdef __linux__
++    const auto root = qEnvironmentVariable("MODAVD_FISHTANK_ROOT");
++    const auto instance = qEnvironmentVariable("MODAVD_INSTANCE_INDEX");
++    if (!root.isEmpty() && !instance.isEmpty())
++        path = root + "/avd/mas_" + instance + ".avd/modavd-keymap.json";
++#endif
++    QFile file(path);
+     if (!file.exists()) {
+         return {{"schemaVersion", 1},      {"revision", 0},      {"enabled", false},
+                 {"activeProfileId", ""},   {"showHints", false}, {"hintOpacity", 0.75},
+@@ -603,6 +633,39 @@ void saveDocument(QObject* owner, const QJsonObject& document,
+                        bytes, 15000);  // The CLI waits up to ten seconds for the instance config lock.
+         return;
+     }
++#elif defined(__linux__)
++    if (hasEditorContext()) {
++        if (const auto error = guestKeyEditError(document); !error.isEmpty()) {
++            finished({}, error);
++            return;
++        }
++        const auto root = qEnvironmentVariable("MODAVD_FISHTANK_ROOT");
++        const auto instance = qEnvironmentVariable("MODAVD_INSTANCE_INDEX");
++        const auto& doc = document;
++        auto done = std::move(finished);
++        auto* proc = new QProcess(owner);
++        auto complete = [proc,done](bool success) {
++            if (proc->property("handled").toBool()) return;
++            proc->setProperty("handled",true);
++            const auto result = QJsonDocument::fromJson(proc->readAllStandardOutput()).object();
++            auto message = QString::fromUtf8(proc->readAllStandardError()).trimmed().left(500);
++            proc->deleteLater();
++            if (success && !result.isEmpty()) done(result,{});
++            else done({},message.isEmpty() ? QStringLiteral("未能保存，请重新加载 / Save failed, reload profiles") : message);
++        };
++        QObject::connect(proc,&QProcess::finished,owner,[complete](int code,QProcess::ExitStatus status) {
++            complete(!code && status == QProcess::NormalExit);
++        });
++        QObject::connect(proc,&QProcess::errorOccurred,owner,[complete](QProcess::ProcessError error) {
++            if (error == QProcess::FailedToStart) complete(false);
++        });
++        QTimer::singleShot(15000,proc,[proc] { if (proc->state() != QProcess::NotRunning) proc->kill(); });
++        proc->start(root + "/modavd", {"--root",root,"keymap","save",instance,"--expect-revision",
++                            QString::number(doc.value("revision").toInteger(-1))});
++        proc->write(QJsonDocument(doc).toJson(QJsonDocument::Compact));
++        proc->closeWriteChannel();
++        return;
++    }
+ #else
+     Q_UNUSED(owner);
+     Q_UNUSED(document);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index 788317c..ad36b8f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -136,6 +136,41 @@ bool modavdKeymapGuestKeyTrigger(const QJsonObject& trigger) {
+            ordinaryKey(code) && (code.startsWith("Key") || code.startsWith("Digit") || code == "Space");
+ }
+ 
++#ifdef __linux__
++static void selectPackageProfile(QJsonObject& doc, const QString& package) {
++    // An instance's active ID only breaks ties *within* this package.
++    // No unscoped fallback: a desktop or system dialog must never inherit a game.
++    if (doc.isEmpty() || !doc["enabled"].isBool() || !doc["activeProfileId"].isString())
++        return;
++    const auto selected = doc["activeProfileId"].toString();
++    QStringList matches;
++    QSet<QString> ids;
++    for (const auto value : doc["profiles"].toArray()) {
++        const auto profile = value.toObject();
++        const auto id = profile["id"].toString();
++        if (id.isEmpty() || ids.contains(id)) {
++            doc = {};
++            return;
++        }
++        ids.insert(id);
++        if (!package.isEmpty() &&
++            profile["application"].toObject()["packageName"].toString() == package)
++            matches.append(id);
++    }
++    const QString id = matches.contains(selected) ? selected :
++                       matches.size() == 1 ? matches.first() : QString();
++    doc["activeProfileId"] = id;
++    doc["enabled"] = doc["enabled"].toBool() && !id.isEmpty();
++}
++
++void ModavdKeymap::setPackage(const QString& package) {
++    if (mPackage == package) return;
++    inputLost();
++    mPackage = package;
++    readDocument(false);
++}
++#endif
++
+ bool modavdKeymapViewportMatches(const QJsonObject& v, QSize size, int rotation) {
+     const int w = v["width"].toInt(), h = v["height"].toInt();
+     if (w < 1 || h < 1 || size.isEmpty() || !validRotation(rotation) ||
+@@ -436,6 +471,9 @@ bool ModavdKeymap::readDocument(bool retryOnReadError, const QJsonObject* saved)
+             const auto bytes = file.read(8 * 1024 * 1024 + 1);
+             if (file.error() == QFileDevice::NoError) doc = QJsonDocument::fromJson(bytes).object();
+         }
++#ifdef __linux__
++        if (mPackage) selectPackageProfile(doc, *mPackage);
++#endif
+         if (retryOnReadError && file.error() != QFileDevice::NoError) {
+             if (!mReadRetry.isActive()) mReadRetry.start(200);
+             return false;
+@@ -757,6 +795,14 @@ void ModavdKeymap::prepareNativeInput() {
+ 
+ bool ModavdKeymap::input(int id, const QString& code, int mods, bool down,
+                          bool repeat, bool inContent, bool reserved, bool otherHeld) {
++#ifdef __linux__
++    // XKB can synthesize a release/press pair on repeat. Keep the
++    // original owner until the physical key goes up.
++    if (repeat) {
++        const auto it = mPresses.constFind(id);
++        return it != mPresses.cend() && it->owner != Owner::Native;
++    }
++#endif
+     // A physical re-press can arrive before the timer event for an expired UP.
+     if (mTimer.isActive() && mNow() >= mNextTick) tick();
+     const int bit = modifier(code);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index 6e15e1d..bbc64df 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -23,6 +23,9 @@ bool modavdKeymapViewportMatches(const QJsonObject& viewport, QSize size,
+ 
+ class ModavdKeymap final {
+ public:
++#ifdef __linux__
++    void setPackage(const QString& package);
++#endif
+     enum class Touch { Down, Move, Up };
+     enum Modifier { Shift = 1, Control = 2, Alt = 4 };
+     struct Output {
+@@ -162,6 +165,9 @@ private:
+     void setError(const QString& error);
+ 
+     QString mPath;
++#ifdef __linux__
++    std::optional<QString> mPackage;
++#endif
+     Output mOutput;
+     QFileSystemWatcher mWatcher;
+     QTimer mReadRetry;
