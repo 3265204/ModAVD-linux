@@ -1,0 +1,12 @@
+// Optional AOSP 17 product module. No shared UID, JNI library or game dependency.
+android_app {
+    name: "ModAVDUnityRefresh",
+    srcs: ["src/**/*.java"],
+    platform_apis: true,
+    certificate: "platform",
+    min_sdk_version: "37",
+    target_sdk_version: "37",
+    optimize: {
+        enabled: false,
+    },
+}
