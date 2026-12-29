@@ -1,0 +1,637 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -590,6 +590,60 @@
+  protected:
+   ThreadState state_{};
+ };
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, GearUpThresholdBeforeCodegen) {
++  uint32_t code[21];
++  for (auto& insn : code) {
++    insn = MovzX(0, 42);
++  }
++  const auto pc = ToGuestAddr(code);
++  for (size_t minimum : {0U, 12U, 20U}) {
++    for (size_t n : {1U, 10U, 11U, 12U, 16U, 19U, 20U, 21U}) {
++      MachineCode mc;
++      const auto end = pc + n * sizeof(code[0]);
++      const auto r = HeavyOptimizeForGearUp(pc, &mc, {.end_pc = end}, minimum);
++      EXPECT_EQ(r.stop_pc, end);
++      EXPECT_EQ(r.number_of_instructions, n);
++      EXPECT_FALSE(r.has_in_region_backedge);
++      EXPECT_EQ(r.status,
++                n < minimum ? HeavyRegionStatus::kDeclined : HeavyRegionStatus::kComplete);
++      EXPECT_EQ(mc.install_size() == 0, n < minimum);
++    }
++  }
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, GearUpPreservesPartialLoop) {
++  const uint32_t code[] = {MovzX(0, 0), CbnzX(0, -4), MrsMidrEl1(1)};
++  const auto pc = ToGuestAddr(code);
++  const auto tail = ToGuestAddr(code + 2);
++  MachineCode complete;
++  const auto full = HeavyOptimizeForGearUp(pc, &complete, {.end_pc = tail}, 20);
++  EXPECT_EQ(full.status, HeavyRegionStatus::kDeclined);
++  EXPECT_TRUE(full.has_in_region_backedge);
++  EXPECT_EQ(complete.install_size(), 0U);
++
++  MachineCode partial;
++  const auto r = HeavyOptimizeForGearUp(pc, &partial, {.end_pc = pc + sizeof(code)}, 20);
++  EXPECT_EQ(r.status, HeavyRegionStatus::kPartial);
++  EXPECT_EQ(r.stop_pc, tail);
++  EXPECT_EQ(r.number_of_instructions, 2U);
++  EXPECT_TRUE(r.has_in_region_backedge);
++  EXPECT_GT(partial.install_size(), 0U);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, GearUpBailIsNotDecline) {
++  const uint32_t code[] = {MovzX(0, 1), MrsMidrEl1(1)};
++  for (size_t prefix : {0U, 1U}) {
++    const auto start = ToGuestAddr(code + 1 - prefix);
++    MachineCode mc;
++    const auto r =
++        HeavyOptimizeForGearUp(start, &mc, {.end_pc = ToGuestAddr(code + 2)}, 20);
++    EXPECT_EQ(r.status, HeavyRegionStatus::kPartial);
++    EXPECT_EQ(r.stop_pc, ToGuestAddr(code + 1));
++    EXPECT_EQ(r.number_of_instructions, prefix);
++    EXPECT_FALSE(r.has_in_region_backedge);
++  }
++}
+ 
+ TEST_F(Arm64HeavyOptimizerFrontendTest, MovzX0Basic) {
+   static const uint32_t code[] = {MovzX(0, 0x1234)};
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -31,21 +31,38 @@
+ #include "berberis/guest_state/guest_addr.h"
+ 
+ #include "frontend.h"
++#include "short_loop.h"
+ 
+ namespace berberis {
+ 
+-// Optimizing (second-gear) translation of the ARM64 region at `pc`. Drives the
+-// ARM64 decoder through the SemanticsPlayer into the HeavyOptimizerFrontend,
+-// then lowers the resulting x86_64 MachineIR with x86_64::GenCode. Mirrors
+-// heavy_optimizer/riscv64/heavy_optimize_region.cc.
+-//
+-// Any instruction the frontend does not lower makes it bail (success_ = false),
+-// so the loop stops and the caller falls back to the lite translator /
+-// interpreter for that region.
++// Keep the standalone optimizer unconditional for callers that want to inspect
++// or execute the generated code independently of the runtime promotion policy.
+ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+-                                                        MachineCode* machine_code,
+-                                                        const HeavyOptimizeParams& params,
+-                                                        bool* out_has_in_region_backedge) {
++                                                       MachineCode* machine_code,
++                                                       const HeavyOptimizeParams& params,
++                                                       bool* out_has_in_region_backedge) {
++  const auto result = HeavyOptimizeForGearUp(pc, machine_code, params, 0);
++  if (out_has_in_region_backedge) {
++    *out_has_in_region_backedge = result.has_in_region_backedge;
++  }
++  return {result.stop_pc,
++          result.status == HeavyRegionStatus::kComplete,
++          result.number_of_instructions};
++}
++
++HeavyRegionResult HeavyOptimizeForGearUp(GuestAddr pc,
++                                         MachineCode* machine_code,
++                                         const HeavyOptimizeParams& params,
++                                         size_t min_instructions) {
++  return HeavyOptimizeWithEntry(pc, machine_code, params, min_instructions, nullptr);
++}
++
++HeavyRegionResult HeavyOptimizeWithEntry(GuestAddr pc,
++                                         MachineCode* machine_code,
++                                         const HeavyOptimizeParams& params,
++                                         size_t min_instructions,
++                                         const uint64_t* entry_x) {
++  modavd_lab::LoopHints hints;
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+   HeavyOptimizerFrontend frontend(&machine_ir, pc);
+@@ -56,7 +73,9 @@
+   while (number_of_instructions != params.max_number_of_instructions &&
+          frontend.GetInsnAddr() < params.end_pc && !frontend.IsRegionEndReached()) {
+     frontend.StartInsn();
+-    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    const auto* code = ToHostAddr<const uint16_t>(frontend.GetInsnAddr());
++    auto size = entry_x ? hints.Decode(decoder, code, number_of_instructions, min_instructions)
++                        : decoder.Decode(code);
+     if (!frontend.success()) {
+       // Do not increment the insn counter if we could not generate the instruction.
+       break;
+@@ -73,13 +92,20 @@
+     TRACE("Heavy optimizing 0x%lx (%lu bytes)", pc, stop_pc - pc);
+   }
+ 
+-  if (out_has_in_region_backedge) {
+-    *out_has_in_region_backedge = frontend.has_in_region_backedge();
++  const bool backedge = frontend.has_in_region_backedge();
++  // Finalize resolves branches. Only a full, counted backedge can bypass
++  // the usual minimum. Partial prefixes keep their original decision path.
++  if (frontend.success() && number_of_instructions < min_instructions &&
++      (!entry_x ||
++       !hints.Promote(number_of_instructions, min_instructions, true, backedge, entry_x))) {
++    return {stop_pc, HeavyRegionStatus::kDeclined, number_of_instructions, backedge};
+   }
+ 
+   x86_64::GenCode(&machine_ir, machine_code);
+-
+-  return {stop_pc, frontend.success(), number_of_instructions};
++  return {stop_pc,
++          frontend.success() ? HeavyRegionStatus::kComplete : HeavyRegionStatus::kPartial,
++          number_of_instructions,
++          backedge};
+ }
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -18,6 +18,7 @@
+ #define BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_OPTIMIZE_REGION_H_
+ 
+ #include <cstddef>
++#include <cstdint>
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -31,6 +32,33 @@
+   size_t max_number_of_instructions = 200;
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+ };
++
++// A partial translation may contain a usable loop prefix. A declined complete
++// translation contains no machine code and must always take the Lite fallback.
++enum class HeavyRegionStatus { kComplete, kPartial, kDeclined };
++
++struct HeavyRegionResult {
++  GuestAddr stop_pc;
++  HeavyRegionStatus status;
++  size_t number_of_instructions;
++  bool has_in_region_backedge;
++};
++
++// Only complete translations are subject to the minimum length. The runtime
++// still decides whether an incomplete prefix is worth installing.
++[[nodiscard, gnu::visibility("hidden")]] HeavyRegionResult HeavyOptimizeForGearUp(GuestAddr pc,
++                                                        MachineCode* machine_code,
++                                                        const HeavyOptimizeParams& params,
++                                                        size_t min_instructions);
++
++// Optional entry snapshot for the local counted-loop experiment. The pointer
++// is borrowed only for this synchronous translation and is never published.
++[[nodiscard, gnu::visibility("hidden")]] HeavyRegionResult HeavyOptimizeWithEntry(
++    GuestAddr pc,
++    MachineCode* machine_code,
++    const HeavyOptimizeParams& params,
++    size_t min_instructions,
++    const uint64_t* entry_x);
+ 
+ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+ // `machine_code`. Returns {stop_pc, success, number_of_instructions}:
+diff --git a/cpu_emulation/heavy_optimizer/arm64/short_loop.h b/cpu_emulation/heavy_optimizer/arm64/short_loop.h
+new file mode 100644
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/short_loop.h
+@@ -0,0 +1,100 @@
++// Local, opt-in promotion experiment. Operates on the decoder's owned words.
++// No machine-code rewrite, additional guest-memory reads or per-title rules.
++#ifndef MODAVD_OFFLINE08_SHORT_LOOP_H_
++#define MODAVD_OFFLINE08_SHORT_LOOP_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace modavd_lab {
++
++// Only consider *complete* 12..19 instruction regions at the usual threshold.
++// Reject data access, FP arithmetic, residual branches, and unknown bodies.
++// A match affects the choice of an existing tier only. Always let the frontend
++// decide validity and backedge presence first.
++inline bool PreferHeavy(const uint32_t* words, size_t size, size_t minimum,
++                        bool complete, bool backedge,
++                        uint32_t* counter = nullptr) {
++  if (!complete || !backedge || !words || minimum != 20 || size < 12 ||
++      size >= 20)
++    return false;
++  size_t length = size;
++  if (words[length - 1] == 0xd65f03c0u) {  // optional MOV or FMOV, RET
++    --length;
++    uint32_t op = words[length - 1];
++    if ((op & 0xffe0ffe0u) == 0x2a0003e0u || (op & 0xfffffc00u) == 0x1e260000u)
++      --length;
++  }
++  size_t count = length - 2;
++  uint32_t sub = words[count];
++  uint32_t reg = sub & 31;
++  // SUBS Wd, Wd, #1; B.NE entry.
++  if (reg == 31 || sub != (0x71000400u | reg << 5 | reg) ||
++      words[count + 1] !=
++          (0x54000001u | ((-static_cast<uint32_t>(count + 1) & 0x7ffffu) << 5)))
++    return false;
++
++  size_t vector = 0, adds = 0, mixes = 0, swaps = 0, selects = 0, tests = 0;
++  for (size_t i = 0; i < count; ++i) {
++    uint32_t op = words[i];
++    uint32_t three = op & 0xffe0fc00u;
++    uint32_t two = op & 0xfffffc00u;
++    if (three == 0x4ea08400u || three == 0x6e201c00u) {  // ADD .4S or EOR .16B
++      ++vector;
++      adds += (three == 0x4ea08400u);
++      mixes += (three == 0x6e201c00u);
++    } else if (two == 0x4ea00800u ||
++               two == 0x6e200800u) {  // REV64 .4S or REV32 .16B
++      ++vector;
++      ++swaps;
++    } else if ((op & 0xffc0001fu) == 0x7200001fu) {  // TST Wn, #imm
++      ++tests;
++    } else if ((op & 31u) == reg) {
++      return false;
++    } else if ((op & 0xffe00c00u) == 0x1a800000u) {  // CSEL Wd, Wn, Wm, cond
++      ++selects;
++    } else if ((op & 0xffe08000u) != 0x0b000000u &&  // ADD Wd, Wn, Wm, LSL #imm
++               (op & 0xffe08000u) != 0x13800000u) {  // EXTR Wd, Wn, Wm, #imm
++      return false;
++    }
++  }
++  bool ok = (vector == count && adds >= 2 && mixes >= 2 &&
++             (swaps == 0 || (swaps >= 2 && swaps * 4 >= count))) ||
++            (vector == 0 && tests >= 3 && selects >= 3 && selects * 5 >= count);
++  if (ok && counter) *counter = reg;
++  return ok;
++}
++
++// The AArch64 decoder takes one 4-byte instruction at a time by memcpy. Give
++// it exactly the same bytes we keep for the decision. No second guest read,
++// and the prefix cannot outlive the local decode. Retire failed/partial input.
++class LoopHints {
++ public:
++  template <class Decoder>
++  uint8_t Decode(Decoder& decoder, const uint16_t* code, size_t i,
++                 size_t minimum) {
++    if (minimum != 20 || i >= 19 || i != captured_) return decoder.Decode(code);
++    std::memcpy(&words_[i], code, sizeof(words_[i]));
++    ++captured_;
++    return decoder.Decode(reinterpret_cast<const uint16_t*>(&words_[i]));
++  }
++  // Only the current loop's low 32-bit countdown is read, once, at entry.
++  // This is a tier hint. No value becomes part of the generated program.
++  // Ignore zero (wraparound) and never guess if the caller lacks this state.
++  bool Promote(size_t n, size_t minimum, bool complete, bool backedge,
++               const uint64_t* entry_x, bool shape_only = false) const {
++    uint32_t counter = 0;
++    if (n != captured_ ||
++        !PreferHeavy(words_, n, minimum, complete, backedge, &counter))
++      return false;
++    return shape_only ||
++           (entry_x && static_cast<uint32_t>(entry_x[counter]) >= 4096);
++  }
++
++ private:
++  uint32_t words_[19];
++  size_t captured_ = 0;
++};
++}  // namespace modavd_lab
++#endif
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -212,13 +212,16 @@
+ // Optimizing (second-gear) translation install. The heavy optimizer translates
+ // the region; if it bails on an instruction it does not yet handle, this returns
+ // {false, ...} and the caller re-lite-translates the whole region.
+-std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
+-    GuestAddr pc) {
++static std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> InstallWithEntry(
++    GuestAddr pc, const uint64_t* entry_x) {
+   MachineCode machine_code;
+-  bool has_in_region_backedge = false;
+-  auto [stop_pc, success, number_of_instructions] = HeavyOptimizeRegion(
+-      pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc)}, &has_in_region_backedge);
+-  size_t size = stop_pc - pc;
++  const auto result = HeavyOptimizeWithEntry(
++      pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc)}, GetGearUpMinInsns(), entry_x);
++  if (result.status == HeavyRegionStatus::kDeclined) {
++    // The caller re-translates without profiling. No code was generated here.
++    return {false, {}, 0, {}};
++  }
++  size_t size = result.stop_pc - pc;
+   // When the heavy frontend bails partway through, the prefix it did translate is
+   // still a valid region ending in an exit to the bailing PC. Install that prefix
+   // ONLY when it captured an in-region loop back-edge — i.e. the hot loop is
+@@ -228,8 +231,8 @@
+   // it is the heavy tier's biggest win. Without a captured back-edge, a partial
+   // prefix would just fragment a still-incomplete loop into extra region
+   // boundaries (slower than the single lite region) — so discard and re-lite.
+-  if (!success) {
+-    if (has_in_region_backedge && size > 0) {
++  if (result.status == HeavyRegionStatus::kPartial) {
++    if (result.has_in_region_backedge && size > 0) {
+       // region digitalis
+       HostCodePiece heavy_piece = InstallTranslated(&machine_code, pc, size, "heavy");
+       if (heavy_piece.code == kNullHostCodeAddr) {
+@@ -240,18 +243,6 @@
+     }
+     return {false, {}, 0, {}};
+   }
+-  // Decline gear-up for fully-translated regions too small for the heavy
+-  // optimizer to help. The size threshold (not the back-edge signal) governs the
+-  // full-success path on purpose: a small loop the heavy tier translates in full
+-  // is not automatically a win — e.g. a tight data-dependent CSEL loop is *slower*
+-  // heavy than lite, so keep it lite. The back-edge signal only rescues a region
+-  // that BAILED (above): there the alternative is re-liting and losing an
+-  // already-captured in-region loop. The caller re-lite-translates a declined
+-  // gear-up without self-profiling, so the region settles on the lite tier
+-  // permanently instead of re-attempting gear-up every threshold.
+-  if (number_of_instructions < GetGearUpMinInsns()) {
+-    return {false, {}, 0, {}};
+-  }
+   // region digitalis
+   HostCodePiece heavy_piece2 = InstallTranslated(&machine_code, pc, size, "heavy");
+   if (heavy_piece2.code == kNullHostCodeAddr) {
+@@ -261,8 +252,13 @@
+   // endregion
+ }
+ 
++std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
++    GuestAddr pc) {
++  return InstallWithEntry(pc, nullptr);
++}
++
+ template <TranslationGear kGear = TranslationGear::kFirst>
+-void TranslateRegion(GuestAddr pc) {
++void TranslateRegion(GuestAddr pc, const uint64_t* entry_x = nullptr) {
+   TranslationCache* cache = TranslationCache::GetInstance();
+ 
+   GuestCodeEntry* entry;
+@@ -298,7 +294,7 @@
+     // Hot region gearing up: try the optimizing tier; if the heavy frontend
+     // bails on an instruction it does not yet handle, re-lite so the hot region
+     // stays JIT-compiled; only then interpret.
+-    std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);
++    std::tie(success, host_code_piece, size, kind) = InstallWithEntry(pc, entry_x);
+     if (!success) {
+       // The region is hot and settles on the lite tier for good (no
+       // self-profiling), so let a loop back to its start run in-region.
+@@ -409,7 +405,13 @@
+   // Only reachable in two-gear mode: the hotness counter is only emitted when
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
++#define MODAVD_LAB_COUNTED_LOOPS 1
++#if defined(MODAVD_LAB_COUNTED_LOOPS) && MODAVD_LAB_COUNTED_LOOPS == 1
++  static_assert(sizeof(state->cpu.x) / sizeof(state->cpu.x[0]) >= 31);
++  TranslateRegion<TranslationGear::kSecond>(state->cpu.insn_addr, &state->cpu.x[0]);
++#else
+   TranslateRegion<TranslationGear::kSecond>(state->cpu.insn_addr);
++#endif
+ }
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -17,6 +17,7 @@
+ #include "gtest/gtest.h"
+ 
+ #include <fcntl.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include <cstddef>
+@@ -51,6 +52,176 @@
+ 
+ class Arm64RuntimeTranslator : public TranslationTest {};
+ 
++// Include inside the anonymous namespace of translator_x86_64_test.cc.
++// This is synthetic AArch64 input. No guest process or title is required.
++extern "C" void berberis_HandleNotTranslated(ThreadState* state);
++extern "C" void berberis_HandleLiteCounterThresholdReached(ThreadState* state);
++
++TEST_F(Arm64RuntimeTranslator, CountedLoopTierAndReuse) {
++  constexpr uint32_t a = 0x4ea18400u;  // add v0.4s, v0.4s, v1.4s
++  constexpr uint32_t e = 0x6e211c00u;  // eor v0.16b, v0.16b, v1.16b
++  constexpr uint32_t d = 0x4ea00800u;  // rev64 v0.4s, v0.4s
++  constexpr uint32_t r = 0x6e200800u;  // rev32 v0.16b, v0.16b
++  static const uint32_t code[] = {
++      a, e, d, r, a, e, d, r, a, e, d, r, a, e,
++      0x71000400u, 0x54fffe21u, 0xd65f03c0u,  // subs w0,w0,#1; b.ne entry; ret
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  const GuestAddr end = pc + sizeof(code);
++  ScopedGuestExecRegion exec_region(pc, sizeof(code));
++  auto* cache = TranslationCache::GetInstance();
++  for (uint64_t count : {0ULL, 4095ULL, 4096ULL, 0x100000003ULL, 0x100001001ULL}) {
++    SCOPED_TRACE(count);
++    cache->InvalidateGuestRange(pc, end + 4);
++    ThreadState state{};
++    state.cpu.insn_addr = pc;
++    state.cpu.x[0] = count;
++    berberis_HandleNotTranslated(&state);
++    auto* first = cache->LookupGuestCodeEntryUnsafeForTesting(pc);
++    ASSERT_NE(first, nullptr);
++    ASSERT_EQ(first->kind, GuestCodeEntry::Kind::kLiteTranslated);
++    berberis_HandleLiteCounterThresholdReached(&state);
++    auto* hot = cache->LookupGuestCodeEntryUnsafeForTesting(pc);
++    ASSERT_NE(hot, nullptr);
++    const bool promoted = static_cast<uint32_t>(count) >= 4096u;
++    ASSERT_EQ(hot->kind, promoted ? GuestCodeEntry::Kind::kHeavyOptimized
++                                  : GuestCodeEntry::Kind::kLiteTranslated);
++    ASSERT_EQ(state.cpu.x[0], count);
++    // Lite stops at the fall-through PC of B.NE. Heavy includes the RET.
++    const GuestAddr stop = promoted ? end : end - sizeof(uint32_t);
++    ASSERT_EQ(hot->guest_size, stop - pc);
++    // Reuse the installation with different inputs. Never run the wraparound case.
++    const auto entry = AsHostCode(hot->host_code->load());
++    for (uint32_t iterations : {3u, 4097u}) {
++      ThreadState run{};
++      run.cpu.insn_addr = pc;
++      run.cpu.x[0] = iterations;
++      run.cpu.x[30] = end;
++      uint32_t expected[] = {1u, 0x1234u, 0x99887766u, 0xffffffffu};
++      const uint32_t add[] = {0xd6115a3u, 0x83f20u, 0x9d21u, 0xc42e1bu};
++      std::memcpy(&run.cpu.v[0], expected, sizeof(expected));
++      std::memcpy(&run.cpu.v[1], add, sizeof(add));
++      for (uint32_t i = 0; i < iterations; ++i) {
++        for (unsigned int step = 0; step < 4; ++step) {
++          for (unsigned int j = 0; j < 4; ++j)
++            expected[j] = (expected[j] + add[j]) ^ add[j];
++          if (step != 3) {
++            for (unsigned int j = 0; j < 4; j += 2) {
++              const auto swap = __builtin_bswap32(expected[j]);
++              expected[j] = __builtin_bswap32(expected[j + 1]);
++              expected[j + 1] = swap;
++            }
++          }
++        }
++      }
++      TestingRunGeneratedCode(&run, entry, stop);
++      EXPECT_EQ(run.cpu.x[0], 0u);
++      EXPECT_EQ(run.cpu.insn_addr, stop);
++      EXPECT_EQ(std::memcmp(&run.cpu.v[0], expected, sizeof(expected)), 0);
++    }
++    cache->InvalidateGuestRange(pc, end + 4);
++  }
++}
++
++// Exercise the generated counter and its own dispatch callback, without
++// directly calling the threshold handler or rewriting the invocation count.
++TEST_F(Arm64RuntimeTranslator, CountedLoopNaturalThreshold) {
++  static const uint32_t code[] = {
++      0x4ea18400u, 0x6e211c00u, 0x4ea00800u, 0x6e200800u,
++      0x4ea18400u, 0x6e211c00u, 0x4ea00800u, 0x6e200800u,
++      0x4ea18400u, 0x6e211c00u, 0x4ea00800u, 0x6e200800u,
++      0x4ea18400u, 0x6e211c00u, 0x71000400u, 0x54fffe21u, 0xd65f03c0u,
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  const GuestAddr end = pc + sizeof(code);
++  ScopedGuestExecRegion exec_region(pc, sizeof(code));
++  auto* cache = TranslationCache::GetInstance();
++  const uint32_t warm = LiteTranslateParams{}.counter_threshold;
++  ASSERT_EQ(warm, 1000u);
++  for (uint32_t remaining : {4095u, 4096u}) {
++    SCOPED_TRACE(remaining);
++    cache->InvalidateGuestRange(pc, end + 4);
++    ThreadState run{};
++    run.cpu.insn_addr = pc;
++    run.cpu.x[0] = warm + remaining;
++    run.cpu.x[30] = end;
++    berberis_HandleNotTranslated(&run);
++    auto* first = cache->LookupGuestCodeEntryUnsafeForTesting(pc);
++    ASSERT_NE(first, nullptr);
++    ASSERT_EQ(first->kind, GuestCodeEntry::Kind::kLiteTranslated);
++    TestingRunGeneratedCode(&run, AsHostCode(first->host_code->load()), end);
++    ASSERT_EQ(run.cpu.insn_addr, pc);
++    ASSERT_EQ(run.cpu.x[0], remaining);
++    auto* hot = cache->LookupGuestCodeEntryUnsafeForTesting(pc);
++    ASSERT_NE(hot, nullptr);
++    const bool promoted = remaining == 4096;
++    ASSERT_EQ(hot->kind, promoted ? GuestCodeEntry::Kind::kHeavyOptimized
++                                  : GuestCodeEntry::Kind::kLiteTranslated);
++    const GuestAddr stop = promoted ? end : end - sizeof(uint32_t);
++    TestingRunGeneratedCode(&run, AsHostCode(hot->host_code->load()), stop);
++    EXPECT_EQ(run.cpu.insn_addr, stop);
++    EXPECT_EQ(run.cpu.x[0], 0u);
++    cache->InvalidateGuestRange(pc, end + 4);
++  }
++}
++
++
++// Local benchmark only, compiled into the host GTest binary for both builds.
++// Use the add/eor/ror input from digitalis-hotpaths/bench/cold.S. Every region
++// ends with RET. Time attempted promotion and normal fallback installation,
++// excluding the profiling counter and execution of guest code.
++TEST_F(Arm64RuntimeTranslator, DISABLED_ShortRegionInstallTime) {
++  constexpr size_t kRegions = 4096;
++  constexpr size_t kStride = 32;
++  static uint32_t code[kRegions][kStride];
++  for (size_t n : {10U, 16U, 19U, 22U}) {
++    for (auto& block : code) {
++      for (size_t i = 0; i < n - 1; i += 3) {
++        block[i] = 0x11004c00;
++        block[i + 1] = 0x4a402800;
++        block[i + 2] = 0x13801c00;
++      }
++      block[n - 1] = 0xd65f03c0;
++    }
++    ScopedGuestExecRegion exec_region(ToGuestAddr(code), sizeof(code));
++    LiteTranslateParams fallback;
++    fallback.allow_in_region_loops = true;
++    size_t heavy = 0;
++    size_t bytes = 0;
++    auto measure = [&](uint32_t* block) {
++      const GuestAddr pc = ToGuestAddr(block);
++      auto [success, piece, size, kind] = HeavyOptimizeAndInstallRegion(pc);
++      if (success) {
++        ++heavy;
++      } else {
++        std::tie(success, piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, fallback);
++      }
++      if (!success || size != 4 * n || !piece.size) {
++        return false;
++      }
++      bytes += piece.size;
++      return true;
++    };
++    for (size_t i = 0; i < 32; ++i) {
++      ASSERT_TRUE(measure(code[i]));
++    }
++    heavy = 0;
++    bytes = 0;
++    struct timespec a, b;
++    ASSERT_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a), 0);
++    for (auto& block : code) {
++      if (!measure(block)) {
++        FAIL() << "failed to install " << n << " instructions";
++      }
++    }
++    ASSERT_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b), 0);
++    ASSERT_EQ(heavy, n < 20 ? 0U : kRegions);
++    const long long elapsed = (b.tv_sec - a.tv_sec) * 1000000000LL + b.tv_nsec - a.tv_nsec;
++    printf("INSTALL %zu %zu %zu %zu %lld\n", n, kRegions, heavy, bytes, elapsed);
++  }
++}
++
++
+ // A region the lite translator fully handles installs a kLiteTranslated entry.
+ TEST_F(Arm64RuntimeTranslator, LiteTranslateSupportedRegion) {
+   static const uint32_t code[] = {
+@@ -117,6 +288,51 @@
+ 
+   EXPECT_FALSE(success);
+   EXPECT_EQ(guest_size, 0U);
++}
++
++// A short, complete loop declines. If the tail instead fails to decode,
++// the same prefix is independently installable thanks to the backedge.
++TEST_F(Arm64RuntimeTranslator, HeavyOptimizeDistinguishesDeclineFromPartialLoop) {
++  static const uint32_t full[] = {
++      0xd2800000,  // movz x0, #0
++      0xb5ffffe0,  // cbnz x0, -4
++      0xd65f03c0,  // ret
++  };
++  static const uint32_t partial[] = {
++      0xd2800000,  // movz x0, #0
++      0xb5ffffe0,  // cbnz x0, -4
++      0xd5380001,  // mrs x1, midr_el1 (unsupported)
++  };
++  for (const uint32_t* code : {full, partial}) {
++    ScopedGuestExecRegion exec_region(ToGuestAddr(code), sizeof(full));
++    for (int pass = 0; pass < 2; ++pass) {
++      auto [ok, piece, bytes, kind] = HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
++      if (code == full) {
++        EXPECT_FALSE(ok);
++        EXPECT_EQ(bytes, 0U);
++        LiteTranslateParams params;
++        params.allow_in_region_loops = true;
++        std::tie(ok, piece, bytes, kind) = TryLiteTranslateAndInstallRegion(ToGuestAddr(code), params);
++        ASSERT_TRUE(ok);
++        EXPECT_EQ(kind, GuestCodeEntry::Kind::kLiteTranslated);
++      } else {
++        ASSERT_TRUE(ok);
++        EXPECT_EQ(kind, GuestCodeEntry::Kind::kHeavyOptimized);
++      }
++      // Lite ends at the backward branch. The Heavy prefix ends at the
++      // unsupported instruction. Both dispatch to the third instruction.
++      ASSERT_EQ(bytes, 2 * sizeof(uint32_t));
++      ASSERT_NE(piece.code, kNullHostCodeAddr);
++      ASSERT_GT(piece.size, 0U);
++      const GuestAddr pc = ToGuestAddr(code);
++      TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + sizeof(full));
++      ThreadState state{};
++      state.cpu.x[0] = 77;
++      state.cpu.insn_addr = pc;
++      TestingRunGeneratedCode(&state, AsHostCode(piece.code), pc + bytes);
++      EXPECT_EQ(state.cpu.x[0], 0U);
++    }
++  }
+ }
+ 
+ // A region the heavy optimizer fully translates but that is smaller than the
