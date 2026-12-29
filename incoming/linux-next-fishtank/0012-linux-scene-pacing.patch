@@ -1,0 +1,87 @@
+From ab019a39ae1605d856be6ffc9f94118501697804 Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:13:22 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E7=A8=B3=E5=AE=9A=E6=B8=B8=E6=88=8F?=
+ =?UTF-8?q?=E5=9C=A8=E4=BD=8E=E5=B8=A7=E7=8E=87=E4=B8=8E=E9=AB=98=E5=B8=A7?=
+ =?UTF-8?q?=E7=8E=87=E5=9C=BA=E6=99=AF=E9=97=B4=E5=88=87=E6=8D=A2=E6=97=B6?=
+ =?UTF-8?q?=E7=9A=84=E8=A1=A5=E5=B8=A7=E9=97=B4=E9=9A=94?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../android/skin/qt/host-frame-generation.cpp | 40 +++++++++++++------
+ 1 file changed, 28 insertions(+), 12 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+index e10b6f5..7eae9ff 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+@@ -270,14 +270,22 @@ void HostFrameGeneration::tickGrid() {
+ bool HostFrameGeneration::scheduleGrid(const QImage& frame, qint64 stamp, qint64 step,
+                                        qint64 period, bool visible) {
+     const bool active = mGridStep > 0;
+-    // Brief dips below half refresh should not empty the queue. Only hold
+-    // the grid there when the selected cap can cover the extra refresh.
++    // Stay on one display clock through 120 -> 55 -> 120 FPS transitions.
++    // Restrict low-rate entry to adaptive modes with enough phases.
++    const bool multi = mAdaptiveCap >= 3 && step >= 5 * ms && mCadenceNs <= 23 * ms;
++    // Leave a small margin around the cap so timer noise near 3x does
++    // not make the two schedulers alternate on consecutive inputs.
+     const int exitPercent = mAdaptiveCap >= 3 ? 250 : 200;
+-    const bool eligible = mAdaptiveCap && mReady && visible && mWasVisible && (active || mDirect) &&
+-                          step >= 3 * ms && step <= 10 * ms &&
++    const int ceiling = multi ? std::min(mAdaptiveCap * 100 + 10, active ? 340 : 315)
++                              : (active ? exitPercent : 179);
++    // A single late input may arrive after the last queued original.
++    // Retain phase across a short gap, but restart after a real pause.
++    const qint64 maxGap = active && multi ? 45 * ms : 4 * step;
++    const bool eligible = mAdaptiveCap && mReady && visible && mWasVisible &&
++                          (active || multi || mDirect) && step >= 3 * ms && step <= 10 * ms &&
+                           mCadenceNs * 100 > step * (active ? 99 : 106) &&
+-                          mCadenceNs * 100 < step * (active ? exitPercent : 179) &&
+-                          period > 0 && period <= step * 4 && mPrevious.size() == frame.size();
++                          mCadenceNs * 100 < step * ceiling &&
++                          period > 0 && period <= maxGap && mPrevious.size() == frame.size();
+     if (!eligible || (active && step != mGridStep)) {
+         if (active) leaveGrid(!mSlots.empty() && visible && mPrevious.size() == frame.size());
+         mGridCandidates = 0;
+@@ -285,8 +293,11 @@ bool HostFrameGeneration::scheduleGrid(const QImage& frame, qint64 stamp, qint64
+     }
+     if (!active && ++mGridCandidates < 5) return false;
+     const qint64 now = mClock.nsecsElapsed();
+-    // Reserve computation time for jitter and three-slot pairs.
+-    const qint64 lead = step * 7 / 2;
++    // Low rates on a 165 Hz guest often alternate 12 and 24 ms apart.
++    // Give the worker extra time only when necessary. On a 144 Hz screen
++    // the lookahead grows from 24.3 ms at 120 FPS to at most 28 ms.
++    const qint64 lead = multi ? std::max(step * 7 / 2, std::min(mCadenceNs + 10 * ms, 28 * ms))
++                              : step * 7 / 2;
+     if (!active) {
+         mGridStep = step;
+         mFilteredStamp = stamp;
+@@ -302,15 +313,20 @@ bool HostFrameGeneration::scheduleGrid(const QImage& frame, qint64 stamp, qint64
+         const qint64 predicted = mFilteredStamp + mCadenceNs;
+         mFilteredStamp = std::clamp((predicted * 3 + stamp) / 4, stamp - step / 2, stamp + step / 2);
+     }
+-    if (now - stamp > 2 * step || mSlots.size() >= 7 || mGridTime > stamp + lead + step) {
++    const qint64 driftLimit = multi ? step * 3 / 2 : step;
++    if (now - stamp > 2 * step || mSlots.size() >= 7 || mGridTime > stamp + lead + driftLimit) {
+         leaveGrid(false);
+         return false;
+     }
+-    // Round each source timestamp onto the same display clock. A late
+-    // pair can span several ticks. Never fill a gap by repeating a picture.
++    const bool wasEmpty = mSlots.empty();
++    if (multi && wasEmpty && mGridTime < now) {
++        // Ignore expired ticks before computing the phase count. Never
++        // spend the next pair trying to catch up to an empty display slot.
++        mGridTime += (now + 2 * ms - mGridTime) / step * step;
++    }
++    // Round both anchors onto the display clock without repeating pixels.
+     const qint64 ticks = (mFilteredStamp + lead - mGridTime + step / 2) / step;
+     const int factor = int(std::clamp<qint64>(ticks, 1, mAdaptiveCap));
+-    const bool wasEmpty = mSlots.empty();
+     const uint64_t serial = ++mSerial;
+     if (factor > 1) {
+         for (int phase = 1; phase < factor; ++phase) {

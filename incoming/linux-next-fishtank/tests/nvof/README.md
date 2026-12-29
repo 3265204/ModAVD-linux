@@ -1,6 +1,6 @@
 # Linux Next 窗口的 NVIDIA 光流补帧
 
-这是可选组件。使用 [FSR 构建流程](../fsr/README.md) 准备已应用 0001 至 0011 的 Linux 窗口源码，或在 release/0.56 + Windows #806 上执行同目录的 `apply-806.sh`。先构建窗口和 FSR 插件并运行 FSR 测试，暂缓生成校验文件。
+这是可选组件。使用 [FSR 构建流程](../fsr/README.md) 准备已应用 0001 至 0013 的 Linux 窗口源码，或在 release/0.56 + Windows #806 上执行同目录的 `apply-806.sh`。先构建窗口和 FSR 插件并运行 FSR 测试，暂缓生成校验文件。
 
 ## 编译
 

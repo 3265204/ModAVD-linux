@@ -54,7 +54,11 @@ int main(int argc, char** argv) {
     Clock::time_point lastPaint;
     const bool guest165 = qEnvironmentVariableIntValue("TEST_GUEST_165HZ") == 1;
     const bool variable = qEnvironmentVariableIntValue("TEST_VARIABLE_165HZ") == 1;
-    if (variable && (repeat || limit < 3 || hz != 120 || display != 144)) return 2;
+    const bool scenes = qEnvironmentVariableIntValue("TEST_SCENES_165HZ") == 1;
+    if (scenes && variable) return 2;
+    if ((variable || scenes) && (repeat || limit < 3 || hz != 120 || display != 144)) return 2;
+    std::vector<Clock::duration> arrivals;
+    std::vector<double> originalDelay;
     Clock::time_point start;
     constexpr int seconds = 3;
     HostFrameGeneration controller([&](const QImage& frame, bool middle) {
@@ -62,6 +66,12 @@ int main(int argc, char** argv) {
         if (frame.isNull() || (!middle && frame.size()!=canvas.size()) ||
             (middle && (frame.width()*h!=frame.height()*w || !seen))) invalid = true;
         if (!middle) {
+            if (scenes && size_t(seen) < arrivals.size() && elapsed >= 1s) {
+                // Includes producer wakeup jitter and presentation queue time.
+                // This is not a measurement of device input or display scanout.
+                originalDelay.push_back(std::chrono::duration<double, std::milli>(
+                        elapsed - arrivals[seen]).count());
+            }
             const auto& expected = sequence[seen % sequence.size()];
             if (repeat ? frame != expected : frame.cacheKey() != expected.cacheKey()) invalid = true;
             ++seen;
@@ -91,14 +101,26 @@ int main(int argc, char** argv) {
     // Warm up at 120 FPS, then cross half refresh and recover. Quantize
     // the full timeline once so half-second transitions do not reset phase.
     const int rates[] = {120, 120, 90, 80, 60, 90, 120, 120};
-    std::vector<Clock::duration> arrivals;
+    const int sceneRates[] = {120, 120, 55, 55, 120, 120, 55, 55};
     for (int segment = 0; segment < (seconds + 1) * 2; ++segment) {
-        const int rate = variable ? rates[segment] : hz;
-        for (int i = 0; i < rate / 2; ++i) {
-            const auto index = segment * rate / 2 + i;
-            const auto ns = (guest165 || variable)
-                                    ? ((index * 165LL + rate / 2) / rate) * 1000000000LL / 165
-                                    : index * 1000000000LL / rate;
+        const int rate = scenes ? sceneRates[segment] : variable ? rates[segment] : hz;
+        // Ceil both endpoints: an odd rate needs alternating 28/27-frame halves.
+        const int first = (segment * rate + 1) / 2;
+        const int end = ((segment + 1) * rate + 1) / 2;
+        for (int index = first; index < end; ++index) {
+            // A missing burst during the recovery leaves a 7-tick gap.
+            if (scenes && index >= 300 && index < 304) continue;
+            auto ns = index * 1000000000LL / rate;
+            if (guest165 || variable || scenes) {
+                auto tick = (index * 165LL + rate / 2) / rate;
+                // Late frames at 55 FPS arrive after 4 or 5 guest refreshes,
+                // followed by a short interval. Keep every original in order.
+                if (scenes && rate == 55) {
+                    const int phase = index % 55;
+                    tick += phase == 24 ? 2 : int(phase % 4 == 1);
+                }
+                ns = tick * 1000000000LL / 165;
+            }
             arrivals.push_back(std::chrono::nanoseconds(ns));
         }
     }
@@ -117,7 +139,8 @@ int main(int argc, char** argv) {
     app.exec();
     producer.join();
     if (variable) std::printf("Variable 165 Hz guest, 120/90/80/60/90/120 FPS\n");
-    if (variable && (peak < 2 || intervals.empty())) return 4;
+    if (scenes) std::printf("Scene changes, 165 Hz guest, 120/55/120/55 FPS\n");
+    if ((variable || scenes) && (peak < 2 || intervals.empty())) return 4;
     const int expected = repeat ? count / 3 : count;
     std::printf("Qt offscreen %dx%d %d->%d Hz, originals=%d/%d ordered=%d, "
                 "%ds window: real=%.2f generated=%.2f total=%.2f /s\n",
@@ -128,6 +151,17 @@ int main(int argc, char** argv) {
         const auto pct = [&](int n) { return intervals[intervals.size() * n / 100]; };
         std::printf("Paint interval ms p5/median/p95/p99/max %.2f %.2f %.2f %.2f %.2f\n",
                     pct(5), pct(50), pct(95), pct(99), intervals.back());
+        if (scenes) {
+            const auto gaps = std::count_if(intervals.begin(), intervals.end(),
+                                            [](double ms) { return ms > 12.0; });
+            std::printf("Paint gaps over 12 ms: %d/%d\n", int(gaps), int(intervals.size()));
+            if (size_t(gaps) * 25 > intervals.size() || originalDelay.empty()) return 4;
+            std::sort(originalDelay.begin(), originalDelay.end());
+            const auto median = originalDelay[originalDelay.size() / 2];
+            const auto tail = originalDelay[originalDelay.size() * 95 / 100];
+            std::printf("Original queue time ms median/p95 %.2f %.2f\n", median, tail);
+            if (median > 20.0 || tail > 29.0) return 4;
+        }
         if (adaptive && hz == 120 && display == 144 && !repeat &&
             (pct(95) > 10.5 || pct(5) < 3.5 || (originals + generated) < seconds * 137)) return 4;
     }
